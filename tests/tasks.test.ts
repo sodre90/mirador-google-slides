@@ -1,11 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { clearTaskCaches, pull, push, signInTask, undoSend } from "../host/tasks.ts";
 import type { AppAuthor, AppTaskContext } from "../mirador/api.ts";
+import { describeDocument } from "../shared/describe.ts";
 import { newDocument, type GoogleSlides } from "../shared/document.ts";
 import { applyOperation } from "../shared/operations.ts";
-import { fakeGcloud, fakeSlides, makePresentationFixture, type FakeSlides } from "./fake-slides.ts";
+import { fakeGcloud, fakeSlides, makePresentationFixture, SLIDE_PICTURE, type FakeSlides } from "./fake-slides.ts";
 
 const AGENT: AppAuthor = { kind: "agent", conversationId: "conv-1", turnSeq: 1 };
 const YOU: AppAuthor = { kind: "you" };
@@ -42,15 +44,15 @@ function setup(accounts: string[], readers = accounts) {
   return { server, gcloud };
 }
 
-function makeCtx(docRef: { doc: GoogleSlides }, author: AppAuthor): AppTaskContext<GoogleSlides> {
+function makeCtx(docRef: { doc: GoogleSlides }, author: AppAuthor, folder = mkdtempSync(join(tmpdir(), "slides-doc-"))): AppTaskContext<GoogleSlides> {
   let seq = 1;
   return {
     get document() {
       return docRef.doc;
     },
-    file: (p) => p,
-    documentFolder: "/tmp",
-    workspaceFolder: "/tmp",
+    file: (p) => join(folder, p),
+    documentFolder: folder,
+    workspaceFolder: folder,
     pluginFolder: "/tmp",
     author,
     async apply(op) {
@@ -181,6 +183,50 @@ describe("Google Slides tasks", () => {
     const undoJson = JSON.stringify(server.batches[1]!.requests);
     expect(undoJson).toContain("Q4 Product Launch");
     expect(undoJson).toContain(`"deleteObject":{"objectId":"${addedId}"}`);
+  });
+
+  test("pull keeps Google's picture of each slide next to the document, and fetches a slide again only when it changed", async () => {
+    const { server } = setup(["ana@example.com"]);
+    const folder = mkdtempSync(join(tmpdir(), "slides-doc-"));
+    const pictures = join(folder, ".gslides-pictures", "1testPresentationIdForMiradorSlides");
+    const state = { doc: applyOperation(newDocument(), { op: "link", url: URL }, AGENT).document };
+
+    await pull.run(makeCtx(state, AGENT, folder));
+    const firstPaths = state.doc.snapshot!.slides.map((slide) => slide.picture!);
+    expect(server.thumbnailsAsked.toSorted()).toEqual(["slide_1", "slide_2"]);
+    expect(firstPaths.every((path) => readFileSync(join(folder, path)).equals(SLIDE_PICTURE))).toBe(true);
+    expect(readFileSync(join(folder, ".gslides-pictures", ".gitignore"), "utf8")).toBe("*\n");
+    expect(describeDocument(state.doc)).toContain(`picture: ${firstPaths[1]}`);
+
+    server.presentation.slides![0]!.slideProperties!.notesPage!.pageElements![0]!.shape!.text = {
+      textElements: [{ textRun: { content: "New talking points\n" } }],
+    };
+    await pull.run(makeCtx(state, AGENT, folder));
+    expect(server.thumbnailsAsked).toHaveLength(2);
+
+    server.presentation.slides![1]!.pageElements![0]!.shape!.text = { textElements: [{ textRun: { content: "Renamed\n" } }] };
+    await pull.run(makeCtx(state, AGENT, folder));
+    expect(server.thumbnailsAsked.slice(2)).toEqual(["slide_2"]);
+    const secondPaths = state.doc.snapshot!.slides.map((slide) => slide.picture!);
+    expect(secondPaths[0]).toBe(firstPaths[0]!);
+    expect(secondPaths[1]).not.toBe(firstPaths[1]!);
+    expect(existsSync(join(folder, firstPaths[1]!))).toBe(false);
+    expect(readdirSync(pictures).toSorted()).toEqual(secondPaths.map((path) => path.split("/").at(-1)!).toSorted());
+  });
+
+  test("pull waits out Google's picture rate limit, and still reads the deck when pictures can't be had", async () => {
+    const { server } = setup(["ana@example.com"]);
+    const state = { doc: applyOperation(newDocument(), { op: "link", url: URL }, AGENT).document };
+
+    server.rateLimitedThumbnails = 3;
+    await pull.run(makeCtx(state, AGENT));
+    expect(server.rateLimitedThumbnails).toBe(0);
+    expect(state.doc.snapshot!.slides.every((slide) => slide.picture)).toBe(true);
+
+    server.failThumbnails = true;
+    const summary = await pull.run(makeCtx(state, AGENT));
+    expect(summary).toContain("Google's pictures of 2 slides couldn't be fetched");
+    expect(state.doc.snapshot!.slides.some((slide) => slide.picture)).toBe(false);
   });
 
   test("sign-in task runs gcloud auth login and reports accounts", async () => {

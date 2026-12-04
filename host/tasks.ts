@@ -21,6 +21,7 @@ import {
   SignInNeeded,
   tokenFor,
 } from "./google.ts";
+import { withPictures } from "./pictures.ts";
 
 const NOBODY_SIGNED_IN = `No Google account is signed in yet: sign in with ${SIGN_IN} in the view.`;
 
@@ -173,22 +174,43 @@ async function runDriveAction(token: string, presentationId: string, action: Dri
   }
 }
 
+/** The snapshot with Google's pictures of its slides; pictures are a nicety, so only stopping the task stops the read. */
+async function pictured(
+  snapshot: Snapshot,
+  document: GoogleSlides,
+  read: { token: string; quotaProject: string | null },
+  context: Pick<AppTaskContext<GoogleSlides>, "documentFolder" | "progress" | "signal">,
+): Promise<{ snapshot: Snapshot; missing: number }> {
+  try {
+    return await withPictures(snapshot, { token: read.token, presentationId: document.presentationId!, quotaProject: read.quotaProject }, context);
+  } catch (error) {
+    if (context.signal.aborted) throw error;
+    return { snapshot, missing: snapshot.slides.length };
+  }
+}
+
+const missingPicturesNote = (missing: number) =>
+  missing > 0 ? ` Google's pictures of ${missing} slide${missing === 1 ? "" : "s"} couldn't be fetched, so the view draws those itself.` : "";
+
 export const pull: AppTask<GoogleSlides> = {
   title: "Read the presentation from Google Slides",
-  async run({ document, apply, progress, signal }: AppTaskContext<GoogleSlides>) {
+  async run(context: AppTaskContext<GoogleSlides>) {
+    const { document, apply, progress, signal } = context;
     progress(null, "Reading the presentation");
-    const { snapshot } = await read(document, signal, false);
+    const fresh = await read(document, signal, false);
+    const { snapshot, missing } = await pictured(fresh.snapshot, document, fresh, context);
     await apply({ op: "pulled", snapshot });
     const slideCount = snapshot.slides.length;
     const openComments = (snapshot.comments ?? []).filter((c) => !c.resolved).length;
     const commentPart = openComments > 0 ? `, ${openComments} open comment${openComments === 1 ? "" : "s"}` : "";
-    return `Read “${snapshot.title}” as ${snapshot.account}: ${slideCount} slide${slideCount === 1 ? "" : "s"}${commentPart}.`;
+    return `Read “${snapshot.title}” as ${snapshot.account}: ${slideCount} slide${slideCount === 1 ? "" : "s"}${commentPart}.${missingPicturesNote(missing)}`;
   },
 };
 
 export const push: AppTask<GoogleSlides> = {
   title: "Send the approved changes to Google Slides",
-  async run({ document, author, apply, progress, signal }: AppTaskContext<GoogleSlides>) {
+  async run(context: AppTaskContext<GoogleSlides>) {
+    const { document, author, apply, progress, signal } = context;
     if (author.kind !== "you") {
       throw new Error("Only the user sends changes to Google Slides, with Send in the view. Ask them to review and approve the pending changes.");
     }
@@ -268,6 +290,7 @@ export const push: AppTask<GoogleSlides> = {
       }
     }
 
+    ({ snapshot: latest } = await pictured(latest, document, { token, quotaProject }, context));
     await apply({ op: "pushed", snapshot: latest, sent: plan.sent, problems: plan.problems, lastSend: plan.lastSend });
 
     const problemCount = Object.keys(plan.problems).length;
@@ -283,7 +306,8 @@ export const push: AppTask<GoogleSlides> = {
 
 export const undoSend: AppTask<GoogleSlides> = {
   title: "Undo the last send to Google Slides",
-  async run({ document, author, apply, progress, signal }: AppTaskContext<GoogleSlides>) {
+  async run(context: AppTaskContext<GoogleSlides>) {
+    const { document, author, apply, progress, signal } = context;
     if (author.kind !== "you") {
       throw new Error("Only the user can undo the last send to Google Slides.");
     }
@@ -320,6 +344,7 @@ export const undoSend: AppTask<GoogleSlides> = {
       // Undo batchUpdate succeeded even if follow-up read failed.
     }
 
+    ({ snapshot: latest } = await pictured(latest, document, { token, quotaProject }, context));
     await apply({ op: "undoneSend", snapshot: latest });
     const base = `Undid the last send (${plan.restored} change${plan.restored === 1 ? "" : "s"} restored).`;
     return plan.skipped.length > 0 ? `${base} Skipped: ${plan.skipped.join("; ")}.` : base;

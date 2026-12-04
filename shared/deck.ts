@@ -20,6 +20,7 @@ import type {
   TableCellSnapshot,
   TextFormatPatch,
   TextStyle,
+  VerticalAlign,
 } from "./document.ts";
 
 export interface ProjectedShapeElement {
@@ -33,6 +34,8 @@ export interface ProjectedShapeElement {
   text: string;
   textStyle?: TextStyle;
   align?: ParagraphAlign;
+  verticalAlign?: VerticalAlign;
+  fontScale?: number;
   hasBullets?: boolean;
   fill?: string | null;
   stroke?: string | null;
@@ -53,6 +56,8 @@ export interface ProjectedTableElement {
   bounds: { x: number; y: number; w: number; h: number };
   rows: number;
   cols: number;
+  columnWidths: number[];
+  rowHeights: number[];
   cells: ProjectedTableCell[];
   deletedBy?: DeleteElementChange;
 }
@@ -85,6 +90,7 @@ export interface ProjectedSlide {
   objectId: string;
   /** 1-based display number among non-deleted slides (null if deleted). */
   slideNumber: number | null;
+  picture?: string;
   layoutName?: string;
   skipped?: boolean;
   baseBackground: string | null;
@@ -118,20 +124,15 @@ export function elementLabel(el: { objectId: string; kind: string; placeholderTy
   return `text box ${el.objectId}`;
 }
 
+/** A shape's first paragraph, with its soft line breaks (vertical tabs) read as spaces. */
+const firstParagraph = (text: string) => (text.split("\n")[0] ?? "").replace(/\s*\u000b\s*/g, " ").trim();
+
+const isTitle = (el: { placeholderType?: string }) => el.placeholderType === "TITLE" || el.placeholderType === "CENTERED_TITLE";
+
 export function slideDisplayTitle(slide: { elements: Array<{ kind: string; placeholderType?: string; text?: string }> }): string {
-  for (const el of slide.elements) {
-    if (el.kind === "shape" && (el.placeholderType === "TITLE" || el.placeholderType === "CENTERED_TITLE")) {
-      const first = (el.text ?? "").split("\n")[0]?.trim();
-      if (first) return first;
-    }
-  }
-  for (const el of slide.elements) {
-    if (el.kind === "shape" && el.text) {
-      const first = el.text.split("\n")[0]?.trim();
-      if (first) return first;
-    }
-  }
-  return "(untitled slide)";
+  const shapes = slide.elements.filter((el) => el.kind === "shape");
+  const titled = [...shapes.filter(isTitle), ...shapes].map((el) => firstParagraph(el.text ?? "")).find(Boolean);
+  return titled ?? "(untitled slide)";
 }
 
 function syntheticSlideElements(change: AddSlideChange, pageW: number, pageH: number): ProjectedElement[] {
@@ -223,6 +224,7 @@ function cloneBaseElement(el: SlideElement): ProjectedElement {
 function cloneBaseSlide(slide: SlideSnapshot): ProjectedSlide {
   return {
     objectId: slide.objectId,
+    picture: slide.picture,
     layoutName: slide.layoutName,
     skipped: slide.skipped,
     slideNumber: null,

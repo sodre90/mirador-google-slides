@@ -38,6 +38,8 @@ export interface Bounds {
   h: number;
 }
 
+export type VerticalAlign = "TOP" | "MIDDLE" | "BOTTOM";
+
 export interface ShapeElement {
   kind: "shape";
   objectId: string;
@@ -48,6 +50,9 @@ export interface ShapeElement {
   text: string;
   textStyle?: TextStyle;
   align?: ParagraphAlign;
+  verticalAlign?: VerticalAlign;
+  /** Google's autofit shrink factor, below 1 when text was shrunk to fit. */
+  fontScale?: number;
   hasBullets?: boolean;
   fill?: string | null;
   stroke?: string | null;
@@ -56,9 +61,13 @@ export interface ShapeElement {
 export interface TableCellSnapshot {
   row: number;
   col: number;
+  rowSpan?: number;
+  colSpan?: number;
   text: string;
   fill?: string | null;
-  bold?: boolean;
+  textStyle?: TextStyle;
+  align?: ParagraphAlign;
+  verticalAlign?: VerticalAlign;
 }
 
 export interface TableElement {
@@ -67,6 +76,10 @@ export interface TableElement {
   bounds: Bounds;
   rows: number;
   cols: number;
+  /** Column widths in points, as drawn on the slide. */
+  columnWidths: number[];
+  /** Row heights in points, as drawn on the slide; Google grows a row past this when its text needs more room. */
+  rowHeights: number[];
   cells: TableCellSnapshot[];
 }
 
@@ -90,6 +103,10 @@ export type SlideElement = ShapeElement | TableElement | ImageElement | LineElem
 
 export interface SlideSnapshot {
   objectId: string;
+  /** Changes whenever anything Google draws on the slide changes, including its layout and master. */
+  contentHash: string;
+  /** Google's own rendering of the slide as of the last read: a PNG path relative to the document's folder. */
+  picture?: string;
   layoutObjectId?: string;
   layoutName?: string;
   skipped?: boolean;
@@ -417,7 +434,6 @@ export function hexToRgbColor(hex: string): { red: number; green: number; blue: 
 
 export function rgbColorToHex(rgb?: { red?: number; green?: number; blue?: number } | null): string | null {
   if (!rgb) return null;
-  if (rgb.red === undefined && rgb.green === undefined && rgb.blue === undefined) return null;
   const clamp = (n?: number) => Math.max(0, Math.min(255, Math.round((n ?? 0) * 255)));
   const toHex = (n: number) => n.toString(16).padStart(2, "0");
   return `#${toHex(clamp(rgb.red))}${toHex(clamp(rgb.green))}${toHex(clamp(rgb.blue))}`;

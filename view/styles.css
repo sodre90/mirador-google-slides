@@ -513,6 +513,15 @@ textarea {
   pointer-events: none;
 }
 
+.slide-picture {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  user-select: none;
+}
+
 .slide-el {
   position: absolute;
   overflow: hidden;
@@ -520,15 +529,30 @@ textarea {
 }
 
 .slide-shape {
-  padding: 0.25em 0.35em;
+  display: flex;
+  flex-direction: column;
   white-space: pre-wrap;
   word-break: break-word;
-  line-height: 1.25;
+  line-height: 1.2;
   cursor: text;
 }
 
-.slide-surface.stage .slide-el:hover {
-  outline: 1px dashed rgba(26, 115, 232, 0.5);
+.slide-surface.thumb .slide-el {
+  cursor: inherit;
+}
+
+.hit-text {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.slide-surface.stage .slide-el:hover,
+.slide-surface.stage .table-cell.hit:hover {
+  outline: 1px dashed rgba(26, 115, 232, 0.6);
 }
 
 .slide-surface.stage .slide-el.selected {
@@ -536,18 +560,22 @@ textarea {
   z-index: 3;
 }
 
-.slide-surface.stage .slide-el.highlighted {
-  outline: 2.5px solid #1a73e8;
-  box-shadow: 0 0 0 3px rgba(26, 115, 232, 0.2);
-  z-index: 4;
-}
-
-.slide-surface.stage .slide-el.pending-agent {
+.slide-surface.stage .slide-el.drawn.pending-agent,
+.slide-surface.stage .table-cell.drawn.pending-agent {
   background-color: rgba(230, 244, 234, 0.72);
 }
 
-.slide-surface.stage .slide-el.pending-yours {
+.slide-surface.stage .slide-el.drawn.pending-yours,
+.slide-surface.stage .table-cell.drawn.pending-yours {
   background-color: rgba(232, 240, 254, 0.72);
+}
+
+.slide-surface.stage .covered.pending-agent {
+  box-shadow: inset 0 0 0 1.5px #188038;
+}
+
+.slide-surface.stage .covered.pending-yours {
+  box-shadow: inset 0 0 0 1.5px #1a73e8;
 }
 
 .slide-surface.stage .slide-el.pending-format {
@@ -556,7 +584,16 @@ textarea {
 
 .slide-surface.stage .slide-el.el-added {
   outline: 2px dashed #188038;
+}
+
+.slide-surface.stage .slide-el.drawn.el-added {
   background-color: rgba(230, 244, 234, 0.65);
+}
+
+.slide-surface.stage .slide-el.highlighted {
+  outline: 2.5px solid #1a73e8;
+  box-shadow: 0 0 0 3px rgba(26, 115, 232, 0.2);
+  z-index: 4;
 }
 
 .slide-surface.stage .slide-el.el-deleted {
@@ -566,15 +603,23 @@ textarea {
   opacity: 0.7;
 }
 
+.slide-surface.pictured .slide-el.el-deleted {
+  background: repeating-linear-gradient(45deg, rgba(197, 34, 31, 0.28) 0 6px, transparent 6px 12px);
+  opacity: 1;
+}
+
 .shape-text {
   width: 100%;
-  height: 100%;
 }
 
 .shape-placeholder {
   color: rgba(95, 99, 104, 0.55);
   font-style: italic;
   font-weight: 400;
+}
+
+.on-dark .shape-placeholder {
+  color: rgba(255, 255, 255, 0.5);
 }
 
 .slide-bullets {
@@ -590,10 +635,9 @@ textarea {
   padding: 0;
   margin: 0;
   resize: none;
-  background: rgba(255, 255, 255, 0.96);
   outline: none;
   font-family: inherit;
-  line-height: 1.25;
+  line-height: 1.2;
 }
 
 .shape-diff {
@@ -622,25 +666,51 @@ textarea {
   font-style: italic;
 }
 
+.on-dark .diff-old,
+.on-dark .diff-cleared {
+  color: #f6aea9;
+}
+
+.on-dark .diff-new {
+  color: #a8dab5;
+}
+
+.on-dark.pending-yours .diff-new {
+  color: #aecbfa;
+}
+
+.slide-el.grows,
+.table-cell.grows {
+  z-index: 2;
+}
+
 /* Slide tables */
-.slide-table-wrap {
-  background: #fff;
-  color: #1f1f1f;
-}
-
 .slide-table {
-  width: 100%;
-  height: 100%;
-  border-collapse: collapse;
-  table-layout: fixed;
+  cursor: text;
 }
 
-.slide-table td {
-  border: 1px solid #cbd5e1;
-  padding: 0.25em 0.4em;
-  vertical-align: middle;
+.slide-surface.pictured .slide-table {
+  overflow: visible;
+}
+
+.table-cell {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
   overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.2;
+}
+
+.slide-table.drawn {
+  border-left: 1px solid #9e9e9e;
+  border-top: 1px solid #9e9e9e;
+}
+
+.slide-table.drawn .table-cell {
+  border-right: 1px solid #9e9e9e;
+  border-bottom: 1px solid #9e9e9e;
 }
 
 .table-cell-editor {
@@ -649,10 +719,24 @@ textarea {
   border: none;
   border-radius: 0;
   padding: 0;
-  background: #fff;
-  color: #1f1f1f;
   outline: none;
   font: inherit;
+}
+
+.bg-change-badge {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: rgba(32, 33, 36, 0.85);
+  color: #fff;
+  font-size: 12px;
+  pointer-events: none;
+  z-index: 5;
 }
 
 /* Slide image placeholder */

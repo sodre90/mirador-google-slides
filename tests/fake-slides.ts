@@ -5,6 +5,15 @@ import { EMU_PER_PT, type GoogleDriveComment, type GooglePresentationResponse } 
 
 const emu = (pt: number) => Math.round(pt * EMU_PER_PT);
 
+/** Google reports this size for every table; the drawn size comes from its columns and rows. */
+const TABLE_PLACEHOLDER_SIZE = { width: { magnitude: 3_000_000, unit: "EMU" }, height: { magnitude: 3_000_000, unit: "EMU" } };
+
+/** A 1×1 PNG, standing in for Google's rendering of a slide. */
+export const SLIDE_PICTURE = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
+
+export const thumbnailPathPattern = /^\/v1\/presentations\/[^/]+\/pages\/([^/]+)\/thumbnail$/;
+export const picturePathPattern = /^\/pictures\/([^/]+)\.png$/;
+
 export function makePresentationFixture(): GooglePresentationResponse {
   return {
     presentationId: "1testPresentationIdForMiradorSlides",
@@ -165,13 +174,15 @@ export function makePresentationFixture(): GooglePresentationResponse {
           },
           {
             objectId: "s2_table",
-            size: { width: { magnitude: emu(300), unit: "EMU" }, height: { magnitude: emu(140), unit: "EMU" } },
+            size: TABLE_PLACEHOLDER_SIZE,
             transform: { scaleX: 1, scaleY: 1, translateX: emu(360), translateY: emu(105), unit: "EMU" },
             table: {
               rows: 2,
               columns: 2,
+              tableColumns: [{ columnWidth: { magnitude: emu(180), unit: "EMU" } }, { columnWidth: { magnitude: emu(120), unit: "EMU" } }],
               tableRows: [
                 {
+                  rowHeight: { magnitude: emu(70), unit: "EMU" },
                   tableCells: [
                     {
                       location: { rowIndex: 0, columnIndex: 0 },
@@ -184,6 +195,7 @@ export function makePresentationFixture(): GooglePresentationResponse {
                   ],
                 },
                 {
+                  rowHeight: { magnitude: emu(70), unit: "EMU" },
                   tableCells: [
                     {
                       location: { rowIndex: 1, columnIndex: 0 },
@@ -234,6 +246,11 @@ export interface FakeSlides {
   presentation: GooglePresentationResponse;
   comments: GoogleDriveComment[];
   expireNextToken: string | null;
+  /** The slides whose picture was asked for, in order. */
+  thumbnailsAsked: string[];
+  /** How many picture requests get Google's 429 before they succeed. */
+  rateLimitedThumbnails: number;
+  failThumbnails: boolean;
   stop(): void;
 }
 
@@ -254,6 +271,9 @@ export function fakeSlides(
     presentation,
     comments,
     expireNextToken: null,
+    thumbnailsAsked: [],
+    rateLimitedThumbnails: 0,
+    failThumbnails: false,
     stop: () => server.stop(true),
   };
 
@@ -266,6 +286,7 @@ export function fakeSlides(
       fake.quotaProjectsSeen.push(quotaProject);
       const url = new URL(request.url);
       fake.requests.push({ method: request.method, pathname: url.pathname, search: url.search });
+      if (picturePathPattern.test(url.pathname)) return new Response(SLIDE_PICTURE, { headers: { "Content-Type": "image/png" } });
 
       if (fake.expireNextToken && token === fake.expireNextToken) {
         fake.expireNextToken = null;
@@ -287,6 +308,17 @@ export function fakeSlides(
           },
           { status: 403 },
         );
+      }
+
+      const thumbnailOf = thumbnailPathPattern.exec(url.pathname)?.[1];
+      if (request.method === "GET" && thumbnailOf) {
+        if (fake.rateLimitedThumbnails > 0) {
+          fake.rateLimitedThumbnails--;
+          return Response.json({ error: { code: 429, message: "Quota exceeded for quota metric 'Expensive read requests'" } }, { status: 429, headers: { "Retry-After": "0" } });
+        }
+        if (fake.failThumbnails) return Response.json({ error: { code: 500, message: "Internal error" } }, { status: 500 });
+        fake.thumbnailsAsked.push(thumbnailOf);
+        return Response.json({ width: 1600, height: 900, contentUrl: `${fake.url}/pictures/${thumbnailOf}.png` });
       }
 
       if (request.method === "GET" && url.pathname.startsWith("/v1/presentations/")) {

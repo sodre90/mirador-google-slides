@@ -267,10 +267,16 @@ export class GoogleError extends Error {
     readonly status: number,
     message: string,
     readonly reason?: string,
+    readonly retryAfterSeconds?: number,
   ) {
     super(message);
   }
 }
+
+const retryAfterOf = (response: Response) => {
+  const seconds = Number.parseFloat(response.headers.get("retry-after") ?? "");
+  return Number.isFinite(seconds) && seconds >= 0 ? seconds : undefined;
+};
 
 export function isQuotaProjectError(error: unknown): boolean {
   if (!(error instanceof GoogleError) || error.status !== 403) return false;
@@ -300,7 +306,12 @@ async function call<Reply>(
   };
   if (!response.ok) {
     const reason = reply.error?.details?.find((d) => typeof d.reason === "string")?.reason;
-    throw new GoogleError(response.status, `${serviceLabel} said ${response.status}: ${reply.error?.message ?? response.statusText}`, reason);
+    throw new GoogleError(
+      response.status,
+      `${serviceLabel} said ${response.status}: ${reply.error?.message ?? response.statusText}`,
+      reason,
+      retryAfterOf(response),
+    );
   }
   return reply;
 }
@@ -313,6 +324,23 @@ export const getPresentation = (token: string, presentationId: string, signal?: 
     `/v1/presentations/${encodeURIComponent(presentationId)}`,
     { signal, quotaProject },
   );
+
+/** Google's rendering of one slide, 1600 px wide; counts against the 60-a-minute "expensive read" quota. */
+export const getThumbnail = (token: string, presentationId: string, pageId: string, signal?: AbortSignal, quotaProject?: string | null) =>
+  call<{ contentUrl: string; width?: number; height?: number }>(
+    slidesApi(),
+    "Google Slides",
+    token,
+    `/v1/presentations/${encodeURIComponent(presentationId)}/pages/${encodeURIComponent(pageId)}/thumbnail?thumbnailProperties.mimeType=PNG&thumbnailProperties.thumbnailSize=LARGE`,
+    { signal, quotaProject },
+  );
+
+/** A thumbnail's address is signed for the account that asked, so it downloads without a token. */
+export async function downloadThumbnail(contentUrl: string, signal?: AbortSignal): Promise<ArrayBuffer> {
+  const response = await fetch(contentUrl, { signal });
+  if (!response.ok) throw new GoogleError(response.status, `Google's slide picture said ${response.status}: ${response.statusText}`);
+  return response.arrayBuffer();
+}
 
 export const batchUpdate = (
   token: string,

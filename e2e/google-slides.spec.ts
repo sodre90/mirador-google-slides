@@ -1,10 +1,10 @@
-import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { expect, test, type FrameLocator, type Page } from "@playwright/test";
 import type { GoogleDriveComment, GooglePresentationResponse } from "../shared/convert.ts";
-import { fakeGcloud, makePresentationFixture } from "../tests/fake-slides.ts";
+import { fakeGcloud, makePresentationFixture, picturePathPattern, SLIDE_PICTURE, thumbnailPathPattern } from "../tests/fake-slides.ts";
 
 const miradorDir = process.env.MIRADOR_DIR ?? join(import.meta.dirname, "..", "..", "visualized-claude-sessions");
 const pluginDir = process.env.GOOGLE_SLIDES_PLUGIN_DIR ?? join(import.meta.dirname, "..");
@@ -21,6 +21,7 @@ const google = {
   batches: [] as Array<{ requests: unknown[]; writeControl?: { requiredRevisionId?: string } }>,
   drivePosts: [] as Array<{ pathname: string; body: unknown }>,
   gets: 0,
+  url: "",
   server: null as Server | null,
   presentation: makePresentationFixture() as GooglePresentationResponse,
   comments: [] as GoogleDriveComment[],
@@ -31,14 +32,23 @@ function startGoogle(): Promise<string> {
     let body = "";
     request.on("data", (chunk) => (body += chunk));
     request.on("end", () => {
+      const reqUrl = request.url ?? "/";
+      const path = reqUrl.split("?")[0]!;
+      if (picturePathPattern.test(path)) {
+        response.setHeader("Content-Type", "image/png");
+        response.end(SLIDE_PICTURE);
+        return;
+      }
       response.setHeader("Content-Type", "application/json");
       if (request.headers.authorization !== "Bearer token-for-ana@example.com") {
         response.statusCode = 403;
         response.end(JSON.stringify({ error: { message: "The caller does not have permission" } }));
         return;
       }
-      const reqUrl = request.url ?? "/";
-      if (request.method === "POST" && reqUrl.includes(":batchUpdate")) {
+      const thumbnailOf = thumbnailPathPattern.exec(path)?.[1];
+      if (request.method === "GET" && thumbnailOf) {
+        response.end(JSON.stringify({ width: 1600, height: 900, contentUrl: `${google.url}/pictures/${thumbnailOf}.png` }));
+      } else if (request.method === "POST" && reqUrl.includes(":batchUpdate")) {
         const parsed = JSON.parse(body) as { requests: unknown[]; writeControl?: { requiredRevisionId?: string } };
         google.batches.push(parsed);
         for (const req of parsed.requests as Array<Record<string, unknown>>) {
@@ -84,11 +94,15 @@ function startGoogle(): Promise<string> {
     });
   });
   return new Promise((resolve) =>
-    google.server!.listen(0, "127.0.0.1", () => resolve(`http://127.0.0.1:${(google.server!.address() as AddressInfo).port}`)),
+    google.server!.listen(0, "127.0.0.1", () => {
+      google.url = `http://127.0.0.1:${(google.server!.address() as AddressInfo).port}`;
+      resolve(google.url);
+    }),
   );
 }
 
 const view = (page: Page): FrameLocator => page.frameLocator(".canvas-panel:visible .canvas-frame.app iframe");
+const pictureLoaded = (picture: HTMLImageElement) => picture.complete && picture.naturalWidth > 0;
 const tool = (conversation: string, name: string, args: Record<string, unknown>) => mirador.callCanvasTool(host, conversation, name, args);
 
 test.beforeAll(async () => {
@@ -165,6 +179,14 @@ test("agent pulls deck, proposes edits/table/notes/new slide, user edits inline,
   await expect(frame.locator('[data-element-id="s1_title"]')).toContainText("Q4 Product Launch");
   await expect(frame.getByTestId("speaker-notes")).toContainText("Welcome everyone to Q4 launch.");
 
+  // Slides show Google's own picture of them, with the elements as click targets over it.
+  await expect(frame.locator(".stage.pictured .slide-picture")).toBeVisible();
+  await expect.poll(() => frame.locator(".stage .slide-picture").evaluate(pictureLoaded)).toBe(true);
+  await expect(frame.locator(".thumb-item .slide-surface.pictured")).toHaveCount(2);
+  await expect(frame.locator('[data-element-id="s1_title"]')).toHaveClass(/\bhit\b/);
+  expect(stateText).toMatch(/picture: \.gslides-pictures\/1testPresentationIdForMiradorSlides\/slide_1-\w+\.png/);
+  expect(existsSync(join(host.projectDir, ".gslides-pictures", ".gitignore"))).toBe(true);
+
   // Agent proposes edits across slides + new slide with notes.
   await tool(conv, "apply", { op: { op: "setText", slide: 2, element: "title", text: "Q4 Key Metrics" } });
   await tool(conv, "apply", { op: { op: "setTableCell", slide: 2, row: 1, col: 1, text: "74" } });
@@ -176,6 +198,8 @@ test("agent pulls deck, proposes edits/table/notes/new slide, user edits inline,
 
   await expect(frame.locator(".thumb-item")).toHaveCount(3);
   await expect(frame.locator(".change-card")).toHaveCount(5);
+  // A new slide has no picture from Google yet, so the view draws it.
+  await expect(frame.locator('.thumb-item[data-slide-number="3"] .slide-surface.drawn')).toContainText("Roadmap");
 
   // Agent cannot approve or push.
   const badApprove = await tool(conv, "apply", { op: { op: "approve", id: "c1" } });
@@ -187,6 +211,7 @@ test("agent pulls deck, proposes edits/table/notes/new slide, user edits inline,
   await frame.locator('[data-change-id="c1"]').click();
   await expect(frame.getByTestId("slide-counter")).toHaveText("Slide 2 / 3");
   await expect(frame.locator('[data-element-id="s2_title"]')).toHaveClass(/highlighted/);
+  await expect(frame.locator('[data-element-id="s2_title"]')).toHaveClass(/\bcovered\b/);
   await expect(frame.locator('[data-element-id="s2_title"] del.diff-old')).toHaveText("Key Metrics");
   await expect(frame.locator('[data-element-id="s2_title"] ins.diff-new')).toHaveText("Q4 Key Metrics");
   await expect(frame.locator('[data-table-cell="1,1"] ins.diff-new')).toHaveText("74");

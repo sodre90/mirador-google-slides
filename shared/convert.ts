@@ -11,7 +11,9 @@ import {
   type SlideSnapshot,
   type Snapshot,
   type TableCellSnapshot,
+  type TableElement,
   type TextStyle,
+  type VerticalAlign,
 } from "./document.ts";
 
 export const EMU_PER_PT = 12_700;
@@ -103,24 +105,31 @@ export interface GoogleShape {
       propertyState?: string;
       outlineFill?: { solidFill?: GoogleSolidFill };
     };
+    contentAlignment?: string;
+    autofit?: { autofitType?: string; fontScale?: number };
   };
 }
 
 export interface GoogleTableCell {
   location?: { rowIndex?: number; columnIndex?: number };
+  rowSpan?: number;
+  columnSpan?: number;
   text?: GoogleTextContent;
   tableCellProperties?: {
     tableCellBackgroundFill?: {
       propertyState?: string;
       solidFill?: GoogleSolidFill;
     };
+    contentAlignment?: string;
   };
 }
 
 export interface GoogleTable {
   rows?: number;
   columns?: number;
+  tableColumns?: Array<{ columnWidth?: GoogleDimension }>;
   tableRows?: Array<{
+    rowHeight?: GoogleDimension;
     tableCells?: GoogleTableCell[];
   }>;
 }
@@ -357,113 +366,188 @@ export function extractPlainText(text?: GoogleTextContent): string {
   return out.endsWith("\n") ? out.slice(0, -1) : out;
 }
 
-function extractTextMetadata(
-  text: GoogleTextContent | undefined,
-  scheme: Record<string, string>,
-): { textStyle?: TextStyle; align?: ParagraphAlign; hasBullets?: boolean } {
-  if (!text?.textElements) return {};
-  let firstRunStyle: GoogleTextStyle | undefined;
-  let align: ParagraphAlign | undefined;
-  let hasBullets = false;
+const PARAGRAPH_ALIGNS: readonly string[] = ["START", "CENTER", "END", "JUSTIFIED"];
+const VERTICAL_ALIGNS: readonly string[] = ["TOP", "MIDDLE", "BOTTOM"];
 
-  for (const el of text.textElements) {
-    if (el.paragraphMarker) {
-      if (!align && el.paragraphMarker.style?.alignment) {
-        const a = el.paragraphMarker.style.alignment;
-        if (a === "START" || a === "CENTER" || a === "END" || a === "JUSTIFIED") align = a;
-      }
-      if (el.paragraphMarker.bullet) hasBullets = true;
-    }
-    if (!firstRunStyle && el.textRun?.content && el.textRun.content.replace(/\n/g, "").length > 0 && el.textRun.style) {
-      firstRunStyle = el.textRun.style;
-    }
-  }
+const paragraphAlignOf = (value?: string): ParagraphAlign | undefined =>
+  value && PARAGRAPH_ALIGNS.includes(value) ? (value as ParagraphAlign) : undefined;
 
-  let textStyle: TextStyle | undefined;
-  if (firstRunStyle) {
-    const color = resolveOpaqueColor(firstRunStyle.foregroundColor?.opaqueColor, scheme) ?? undefined;
-    const fontSize = firstRunStyle.fontSize?.magnitude !== undefined ? Math.round(dimensionToPt(firstRunStyle.fontSize) * 10) / 10 : undefined;
-    const style: TextStyle = {
-      ...(firstRunStyle.bold ? { bold: true } : {}),
-      ...(firstRunStyle.italic ? { italic: true } : {}),
-      ...(firstRunStyle.underline ? { underline: true } : {}),
-      ...(firstRunStyle.strikethrough ? { strikethrough: true } : {}),
-      ...(fontSize ? { fontSize } : {}),
-      ...(color ? { color } : {}),
-      ...(firstRunStyle.fontFamily ? { fontFamily: firstRunStyle.fontFamily } : {}),
-      ...(firstRunStyle.link?.url ? { link: firstRunStyle.link.url } : {}),
-    };
-    if (Object.keys(style).length > 0) textStyle = style;
-  }
+const verticalAlignOf = (value?: string): VerticalAlign | undefined =>
+  value && VERTICAL_ALIGNS.includes(value) ? (value as VerticalAlign) : undefined;
 
-  return {
-    ...(textStyle ? { textStyle } : {}),
-    ...(align ? { align } : {}),
-    ...(hasBullets ? { hasBullets: true } : {}),
+const hasVisibleText = (content?: string) => Boolean(content && content.replace(/[\n\u000b]/g, "").length > 0);
+
+/** The style of the first run that shows text; a layout or master placeholder holds only empty paragraphs, so it takes its first run. */
+function firstRunStyle(text: GoogleTextContent | undefined, emptyRunsCount: boolean): GoogleTextStyle | undefined {
+  const runs = (text?.textElements ?? []).flatMap((el) => (el.textRun ? [el.textRun] : []));
+  const shown = runs.find((run) => run.style && (emptyRunsCount || hasVisibleText(run.content)));
+  return shown?.style;
+}
+
+const firstParagraphAlign = (text?: GoogleTextContent) =>
+  paragraphAlignOf((text?.textElements ?? []).find((el) => el.paragraphMarker?.style?.alignment)?.paragraphMarker?.style?.alignment);
+
+const hasBulletsIn = (text?: GoogleTextContent) => (text?.textElements ?? []).some((el) => el.paragraphMarker?.bullet);
+
+function textStyleOf(raw: GoogleTextStyle | undefined, scheme: Record<string, string>): TextStyle | undefined {
+  if (!raw) return undefined;
+  const color = resolveOpaqueColor(raw.foregroundColor?.opaqueColor, scheme) ?? undefined;
+  const fontSize = raw.fontSize?.magnitude !== undefined ? Math.round(dimensionToPt(raw.fontSize) * 10) / 10 : undefined;
+  const style: TextStyle = {
+    ...(raw.bold ? { bold: true } : {}),
+    ...(raw.italic ? { italic: true } : {}),
+    ...(raw.underline ? { underline: true } : {}),
+    ...(raw.strikethrough ? { strikethrough: true } : {}),
+    ...(fontSize ? { fontSize } : {}),
+    ...(color ? { color } : {}),
+    ...(raw.fontFamily ? { fontFamily: raw.fontFamily } : {}),
+    ...(raw.link?.url ? { link: raw.link.url } : {}),
   };
+  return Object.keys(style).length > 0 ? style : undefined;
+}
+
+/** What a placeholder on a layout or master hands down to the shapes that fill it on slides. */
+interface PlaceholderLook {
+  style: GoogleTextStyle;
+  align?: ParagraphAlign;
+  verticalAlign?: VerticalAlign;
+}
+
+interface PlaceholderTemplate {
+  look: PlaceholderLook;
+  parentId?: string;
+}
+
+function placeholderTemplates(pages: GooglePage[]): Map<string, PlaceholderTemplate> {
+  const templates = new Map<string, PlaceholderTemplate>();
+  for (const el of pages.flatMap((page) => page.pageElements ?? [])) {
+    if (!el.shape?.placeholder) continue;
+    templates.set(el.objectId, {
+      look: {
+        style: firstRunStyle(el.shape.text, true) ?? {},
+        align: firstParagraphAlign(el.shape.text),
+        verticalAlign: verticalAlignOf(el.shape.shapeProperties?.contentAlignment),
+      },
+      parentId: el.shape.placeholder.parentObjectId,
+    });
+  }
+  return templates;
+}
+
+const MAX_PLACEHOLDER_DEPTH = 4;
+
+function inheritedLook(templates: Map<string, PlaceholderTemplate>, objectId: string | undefined, depth = 0): PlaceholderLook {
+  const template = objectId ? templates.get(objectId) : undefined;
+  if (!template || depth > MAX_PLACEHOLDER_DEPTH) return { style: {} };
+  const parent = inheritedLook(templates, template.parentId, depth + 1);
+  return {
+    style: { ...parent.style, ...template.look.style },
+    align: template.look.align ?? parent.align,
+    verticalAlign: template.look.verticalAlign ?? parent.verticalAlign,
+  };
+}
+
+interface ConvertContext {
+  scheme: Record<string, string>;
+  templates: Map<string, PlaceholderTemplate>;
+}
+
+function shapeOf(el: GooglePageElement, shape: GoogleShape, bounds: Bounds, context: ConvertContext): SlideElement {
+  const inherited = inheritedLook(context.templates, shape.placeholder?.parentObjectId);
+  const style = textStyleOf({ ...inherited.style, ...firstRunStyle(shape.text, false) }, context.scheme);
+  const align = firstParagraphAlign(shape.text) ?? inherited.align;
+  const verticalAlign = verticalAlignOf(shape.shapeProperties?.contentAlignment) ?? inherited.verticalAlign;
+  const fontScale = shape.shapeProperties?.autofit?.fontScale;
+  const fill = resolveSolidFill(shape.shapeProperties?.shapeBackgroundFill, context.scheme);
+  const stroke =
+    shape.shapeProperties?.outline?.propertyState === "NOT_RENDERED"
+      ? null
+      : resolveOpaqueColor(shape.shapeProperties?.outline?.outlineFill?.solidFill?.color, context.scheme);
+  return {
+    kind: "shape",
+    objectId: el.objectId,
+    shapeType: shape.shapeType ?? "TEXT_BOX",
+    ...(shape.placeholder?.type ? { placeholderType: shape.placeholder.type } : {}),
+    ...(shape.placeholder?.index !== undefined ? { placeholderIndex: shape.placeholder.index } : {}),
+    bounds,
+    text: extractPlainText(shape.text),
+    ...(style ? { textStyle: style } : {}),
+    ...(align ? { align } : {}),
+    ...(verticalAlign ? { verticalAlign } : {}),
+    ...(fontScale !== undefined && fontScale < 1 ? { fontScale } : {}),
+    ...(hasBulletsIn(shape.text) ? { hasBullets: true } : {}),
+    ...(fill !== null ? { fill } : {}),
+    ...(stroke !== null ? { stroke } : {}),
+  };
+}
+
+const roundPt = (pt: number) => Math.round(pt * 10) / 10;
+const sum = (values: number[]) => values.reduce((total, value) => total + value, 0);
+const evenSplit = (total: number, parts: number) => Array.from({ length: parts }, () => roundPt(total / Math.max(1, parts)));
+
+/** Google reports a placeholder size for tables; their drawn size is the sum of their columns and rows. */
+function tableGeometry(el: GooglePageElement, table: GoogleTable, matrix: Matrix2D, rows: number, cols: number) {
+  const widths = (table.tableColumns ?? []).map((column) => dimensionToPt(column.columnWidth));
+  const heights = (table.tableRows ?? []).map((row) => dimensionToPt(row.rowHeight));
+  const measured = widths.length === cols && heights.length === rows && [...widths, ...heights].every((value) => value > 0);
+  if (!measured) {
+    const bounds = computeBounds(el.size, matrix);
+    return { bounds, columnWidths: evenSplit(bounds.w, cols), rowHeights: evenSplit(bounds.h, rows) };
+  }
+  const drawnSize = { width: { magnitude: sum(widths), unit: "PT" }, height: { magnitude: sum(heights), unit: "PT" } };
+  const bounds = computeBounds(drawnSize, matrix);
+  const scaleX = bounds.w / sum(widths);
+  const scaleY = bounds.h / sum(heights);
+  return {
+    bounds,
+    columnWidths: widths.map((width) => roundPt(width * scaleX)),
+    rowHeights: heights.map((height) => roundPt(height * scaleY)),
+  };
+}
+
+function tableCellOf(cell: GoogleTableCell, row: number, col: number, scheme: Record<string, string>): TableCellSnapshot {
+  const fill = resolveSolidFill(cell.tableCellProperties?.tableCellBackgroundFill, scheme);
+  const style = textStyleOf(firstRunStyle(cell.text, false), scheme);
+  const align = firstParagraphAlign(cell.text);
+  const verticalAlign = verticalAlignOf(cell.tableCellProperties?.contentAlignment);
+  return {
+    row: cell.location?.rowIndex ?? row,
+    col: cell.location?.columnIndex ?? col,
+    ...((cell.rowSpan ?? 1) > 1 ? { rowSpan: cell.rowSpan } : {}),
+    ...((cell.columnSpan ?? 1) > 1 ? { colSpan: cell.columnSpan } : {}),
+    text: extractPlainText(cell.text),
+    ...(fill ? { fill } : {}),
+    ...(style ? { textStyle: style } : {}),
+    ...(align ? { align } : {}),
+    ...(verticalAlign ? { verticalAlign } : {}),
+  };
+}
+
+function tableOf(el: GooglePageElement, table: GoogleTable, matrix: Matrix2D, scheme: Record<string, string>): TableElement {
+  const rows = table.tableRows?.length ?? table.rows ?? 0;
+  const cols = table.columns ?? table.tableRows?.[0]?.tableCells?.length ?? 0;
+  const cells = (table.tableRows ?? []).flatMap((rowObj, r) => (rowObj.tableCells ?? []).map((cell, c) => tableCellOf(cell, r, c, scheme)));
+  return { kind: "table", objectId: el.objectId, ...tableGeometry(el, table, matrix, rows, cols), rows, cols, cells };
 }
 
 function convertElements(
   elements: GooglePageElement[] | undefined,
   parentMatrix: Matrix2D,
-  scheme: Record<string, string>,
+  context: ConvertContext,
   out: SlideElement[],
 ): void {
+  const { scheme } = context;
   for (const el of elements ?? []) {
     const matrix = composeMatrices(parentMatrix, transformToMatrix(el.transform));
     if (el.elementGroup?.children) {
-      convertElements(el.elementGroup.children, matrix, scheme, out);
+      convertElements(el.elementGroup.children, matrix, context, out);
       continue;
     }
     const bounds = computeBounds(el.size, matrix);
     if (el.shape) {
-      const text = extractPlainText(el.shape.text);
-      const meta = extractTextMetadata(el.shape.text, scheme);
-      const fill = resolveSolidFill(el.shape.shapeProperties?.shapeBackgroundFill, scheme);
-      const stroke =
-        el.shape.shapeProperties?.outline?.propertyState === "NOT_RENDERED"
-          ? null
-          : resolveOpaqueColor(el.shape.shapeProperties?.outline?.outlineFill?.solidFill?.color, scheme);
-      out.push({
-        kind: "shape",
-        objectId: el.objectId,
-        shapeType: el.shape.shapeType ?? "TEXT_BOX",
-        ...(el.shape.placeholder?.type ? { placeholderType: el.shape.placeholder.type } : {}),
-        ...(el.shape.placeholder?.index !== undefined ? { placeholderIndex: el.shape.placeholder.index } : {}),
-        bounds,
-        text,
-        ...meta,
-        ...(fill !== null ? { fill } : {}),
-        ...(stroke !== null ? { stroke } : {}),
-      });
+      out.push(shapeOf(el, el.shape, bounds, context));
     } else if (el.table) {
-      const cells: TableCellSnapshot[] = [];
-      const rows = el.table.tableRows?.length ?? el.table.rows ?? 0;
-      const cols = el.table.columns ?? el.table.tableRows?.[0]?.tableCells?.length ?? 0;
-      (el.table.tableRows ?? []).forEach((rowObj, r) => {
-        (rowObj.tableCells ?? []).forEach((cellObj, c) => {
-          const rowIndex = cellObj.location?.rowIndex ?? r;
-          const colIndex = cellObj.location?.columnIndex ?? c;
-          const text = extractPlainText(cellObj.text);
-          const fill = resolveSolidFill(cellObj.tableCellProperties?.tableCellBackgroundFill, scheme);
-          const meta = extractTextMetadata(cellObj.text, scheme);
-          cells.push({
-            row: rowIndex,
-            col: colIndex,
-            text,
-            ...(fill ? { fill } : {}),
-            ...(meta.textStyle?.bold ? { bold: true } : {}),
-          });
-        });
-      });
-      out.push({
-        kind: "table",
-        objectId: el.objectId,
-        bounds,
-        rows,
-        cols,
-        cells,
-      });
+      out.push(tableOf(el, el.table, matrix, scheme));
     } else if (el.image) {
       out.push({
         kind: "image",
@@ -508,6 +592,28 @@ export function commentsOf(response?: GoogleDriveCommentsResponse | null): Comme
     });
   }
   return out;
+}
+
+/** Image addresses Google signs anew on every read, so they would make every read look like a change. */
+const withoutSignedUrls = (key: string, value: unknown) => (key === "contentUrl" ? undefined : value);
+
+const drawnJson = (page: GooglePage) => JSON.stringify(page, withoutSignedUrls);
+
+const slideWithoutNotes = (slide: GooglePage): GooglePage =>
+  slide.slideProperties ? { ...slide, slideProperties: { ...slide.slideProperties, notesPage: undefined } } : slide;
+
+/** cyrb53: a fast 53-bit string hash, enough to tell whether a slide's picture is stale. */
+export function hashOf(text: string): string {
+  let h1 = 0xdeadbeef;
+  let h2 = 0x41c6ce57;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
 }
 
 export function snapshotOf(
@@ -562,12 +668,20 @@ export function snapshotOf(
     layoutBgById.set(layout.objectId, resolveSolidFill(layout.pageProperties?.pageBackgroundFill, scheme));
   }
 
+  const templates = placeholderTemplates([...(presentation.masters ?? []), ...(presentation.layouts ?? [])]);
+  const pageHashes = new Map(
+    [...(presentation.masters ?? []), ...(presentation.layouts ?? [])].map((page) => [page.objectId, hashOf(drawnJson(page))]),
+  );
+
   const slides: SlideSnapshot[] = (presentation.slides ?? []).map((slide) => {
     const masterId = slide.slideProperties?.masterObjectId;
     const layoutId = slide.slideProperties?.layoutObjectId;
     const scheme = (masterId && schemesByMaster.get(masterId)) || fallbackScheme;
     const elements: SlideElement[] = [];
-    convertElements(slide.pageElements, IDENTITY_MATRIX, scheme, elements);
+    convertElements(slide.pageElements, IDENTITY_MATRIX, { scheme, templates }, elements);
+    const contentHash = hashOf(
+      [drawnJson(slideWithoutNotes(slide)), layoutId && pageHashes.get(layoutId), masterId && pageHashes.get(masterId)].join("\0"),
+    );
 
     const background =
       resolveSolidFill(slide.pageProperties?.pageBackgroundFill, scheme) ??
@@ -584,6 +698,7 @@ export function snapshotOf(
 
     return {
       objectId: slide.objectId,
+      contentHash,
       ...(layoutId ? { layoutObjectId: layoutId } : {}),
       ...(layoutId && layoutById.get(layoutId) ? { layoutName: layoutById.get(layoutId)!.displayName } : {}),
       ...(slide.slideProperties?.isSkipped ? { skipped: true } : {}),

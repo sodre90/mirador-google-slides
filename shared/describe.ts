@@ -26,6 +26,10 @@ export function describeDocument(doc: GoogleSlides): string {
     lines.push(`Layouts: ${snap.layouts.map((l) => l.name).join(", ")}`);
   }
 
+  if (snap.slides.some((slide) => slide.picture)) {
+    lines.push("Each slide's `picture` is Google's own rendering of it as of the last read, without the pending changes, a PNG relative to this document's folder: open it to see how the slide looks.");
+  }
+
   lines.push("");
   lines.push("## Slides");
   for (const slide of deck.slides) {
@@ -41,6 +45,7 @@ export function describeDocument(doc: GoogleSlides): string {
     lines.push(
       `### ${numLabel}: ${title} [${slide.objectId}]${slide.layoutName ? ` (${slide.layoutName})` : ""}${flags.length ? ` {${flags.join(", ")}}` : ""}`,
     );
+    if (slide.picture) lines.push(`  picture: ${slide.picture}`);
 
     if (slide.elements.length === 0) {
       lines.push("  (no elements)");
