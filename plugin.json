@@ -1,0 +1,14 @@
+{
+  "name": "google-slides",
+  "title": "Google Slides",
+  "icon": "icon.svg",
+  "tagline": "Edit Google Slides with your agent, approve each change, and send when ready",
+  "description": "Opens a Google Slides presentation in a canvas tab. Your agent reads slides, shapes, tables, speaker notes, and comments, and proposes text, layout, note, formatting, or slide order changes; you edit slides directly, approve each change, and send them to Google Slides with conflict checks.",
+  "version": "0.1.0",
+  "api": 28,
+  "app": {
+    "host": "mirador/host.ts",
+    "view": "dist/view.js"
+  },
+  "build": "bun install && bun run build"
+}
