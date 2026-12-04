@@ -226,8 +226,11 @@ export interface FakeSlides {
   batches: Array<{ requests: unknown[]; writeControl?: { requiredRevisionId?: string } }>;
   drivePosts: Array<{ pathname: string; body: unknown }>;
   tokens: string[];
+  quotaProjectsSeen: Array<string | null>;
   requests: Array<{ method: string; pathname: string; search: string }>;
   readers: Set<string>;
+  /** When set, Slides API requests without this x-goog-user-project header get Google's real SERVICE_DISABLED 403. */
+  requiredQuotaProject: string | null;
   presentation: GooglePresentationResponse;
   comments: GoogleDriveComment[];
   expireNextToken: string | null;
@@ -244,8 +247,10 @@ export function fakeSlides(
     batches: [],
     drivePosts: [],
     tokens: [],
+    quotaProjectsSeen: [],
     requests: [],
     readers: new Set(readers),
+    requiredQuotaProject: null,
     presentation,
     comments,
     expireNextToken: null,
@@ -256,7 +261,9 @@ export function fakeSlides(
     port: 0,
     async fetch(request) {
       const token = request.headers.get("authorization")?.replace(/^Bearer /, "") ?? "";
+      const quotaProject = request.headers.get("x-goog-user-project");
       fake.tokens.push(token);
+      fake.quotaProjectsSeen.push(quotaProject);
       const url = new URL(request.url);
       fake.requests.push({ method: request.method, pathname: url.pathname, search: url.search });
 
@@ -267,6 +274,19 @@ export function fakeSlides(
       const account = token.replace(/^token-for-/, "");
       if (!fake.readers.has(account)) {
         return Response.json({ error: { message: "The caller does not have permission" } }, { status: 403 });
+      }
+      if (url.pathname.startsWith("/v1/presentations/") && fake.requiredQuotaProject && quotaProject !== fake.requiredQuotaProject) {
+        return Response.json(
+          {
+            error: {
+              code: 403,
+              message: "The slides.googleapis.com API requires a quota project, which is not set by default.",
+              status: "PERMISSION_DENIED",
+              details: [{ reason: "SERVICE_DISABLED" }],
+            },
+          },
+          { status: 403 },
+        );
       }
 
       if (request.method === "GET" && url.pathname.startsWith("/v1/presentations/")) {

@@ -5,13 +5,17 @@ import { planPush, planUndoSend, type DriveAction } from "../shared/push.ts";
 import { SIGN_IN } from "../shared/sign-in.ts";
 import {
   batchUpdate,
+  candidateQuotaProjects,
   clearAuthCache,
   createComment,
   createReply,
+  discoverSlidesQuotaProject,
   getPresentation,
   GoogleError,
   invalidateToken,
+  isQuotaProjectError,
   listComments,
+  rememberQuotaProject,
   signedInAccounts,
   signIn,
   SignInNeeded,
@@ -24,11 +28,57 @@ export function clearTaskCaches() {
   clearAuthCache();
 }
 
+async function fetchPresentationForAccount(
+  token: string,
+  account: string,
+  presentationId: string,
+  preferredQuotaProject: string | null | undefined,
+  signal: AbortSignal,
+): Promise<{ snapshot: Snapshot; quotaProject: string | null }> {
+  const candidates: Array<string | null> = [...candidateQuotaProjects(account, preferredQuotaProject)];
+  // If no candidate quota project was configured, still try once without the header (works for custom test servers).
+  if (candidates.length === 0) candidates.push(null);
+
+  let lastQuotaError: GoogleError | null = null;
+
+  const tryFetch = async (quotaProject: string | null) => {
+    const [presentation, comments] = await Promise.all([
+      getPresentation(token, presentationId, signal, quotaProject),
+      listComments(token, presentationId, signal),
+    ]);
+    if (quotaProject) rememberQuotaProject(account, quotaProject);
+    return { snapshot: snapshotOf(presentation, account, Date.now(), comments), quotaProject };
+  };
+
+  for (const qp of candidates) {
+    try {
+      return await tryFetch(qp);
+    } catch (error) {
+      if (isQuotaProjectError(error)) {
+        lastQuotaError = error as GoogleError;
+        continue;
+      }
+      throw error;
+    }
+  }
+
+  // Last resort: scan the account's active GCP projects for one with slides.googleapis.com enabled.
+  if (lastQuotaError) {
+    const discovered = await discoverSlidesQuotaProject(token, signal);
+    if (discovered && !candidates.includes(discovered)) {
+      return await tryFetch(discovered);
+    }
+    throw lastQuotaError;
+  }
+
+  throw new Error("Unable to determine a Google Cloud quota project for Google Slides.");
+}
+
 async function read(
   document: GoogleSlides,
   signal: AbortSignal,
   useCache = false,
-): Promise<{ snapshot: Snapshot; token: string }> {
+): Promise<{ snapshot: Snapshot; token: string; quotaProject: string | null }> {
   if (!document.presentationId) {
     throw new Error('No presentation is linked yet: apply { "op": "link", "url": "<the presentation\'s address>" } first.');
   }
@@ -37,14 +87,7 @@ async function read(
   const last = document.snapshot?.account;
   const ordered = last && accounts.includes(last) ? [last, ...accounts.filter((a) => a !== last)] : accounts;
   const refusals: string[] = [];
-
-  const fetchWithToken = async (token: string, account: string) => {
-    const [presentation, comments] = await Promise.all([
-      getPresentation(token, document.presentationId!, signal),
-      listComments(token, document.presentationId!, signal),
-    ]);
-    return snapshotOf(presentation, account, Date.now(), comments);
-  };
+  let sawQuotaProjectError = false;
 
   for (const account of ordered) {
     let token: string;
@@ -55,24 +98,52 @@ async function read(
       continue;
     }
     try {
-      const snapshot = await fetchWithToken(token, account);
-      return { snapshot, token };
+      const { snapshot, quotaProject } = await fetchPresentationForAccount(
+        token,
+        account,
+        document.presentationId,
+        document.quotaProject,
+        signal,
+      );
+      return { snapshot, token, quotaProject };
     } catch (error) {
       if (error instanceof GoogleError && error.status === 401) {
         invalidateToken(account);
         try {
           token = await tokenFor(account, true);
-          const snapshot = await fetchWithToken(token, account);
-          return { snapshot, token };
+          const { snapshot, quotaProject } = await fetchPresentationForAccount(
+            token,
+            account,
+            document.presentationId,
+            document.quotaProject,
+            signal,
+          );
+          return { snapshot, token, quotaProject };
         } catch (retryError) {
+          if (isQuotaProjectError(retryError)) {
+            sawQuotaProjectError = true;
+            refusals.push(`${account} needs a Google Cloud quota project with slides.googleapis.com enabled.`);
+            continue;
+          }
           if (!(retryError instanceof GoogleError) || ![401, 403, 404].includes(retryError.status)) throw retryError;
           refusals.push(`${account} can't open it (${retryError.status}).`);
           continue;
         }
       }
+      if (isQuotaProjectError(error)) {
+        sawQuotaProjectError = true;
+        refusals.push(`${account} needs a Google Cloud quota project with slides.googleapis.com enabled.`);
+        continue;
+      }
       if (!(error instanceof GoogleError) || ![401, 403, 404].includes(error.status)) throw error;
       refusals.push(`${account} can't open it (${error.status}).`);
     }
+  }
+
+  if (sawQuotaProjectError) {
+    throw new Error(
+      `Google Slides API requires a Google Cloud quota project with slides.googleapis.com enabled: ${refusals.join(" ")} Set a quota project below (or enable it via: gcloud services enable slides.googleapis.com --project=<PROJECT_ID>).`,
+    );
   }
 
   throw new SignInNeeded(
@@ -129,7 +200,7 @@ export const push: AppTask<GoogleSlides> = {
     }
 
     progress(null, "Checking Google Slides for conflicts");
-    const { snapshot: fresh, token } = await read(document, signal, true);
+    const { snapshot: fresh, token, quotaProject } = await read(document, signal, true);
     const plan = planPush(document, fresh);
     let latest = fresh;
 
@@ -143,13 +214,14 @@ export const push: AppTask<GoogleSlides> = {
           ...(fresh.revisionId ? { writeControl: { requiredRevisionId: fresh.revisionId } } : {}),
         },
         signal,
+        quotaProject,
       );
 
       // Populate speaker notes on any newly created slides once Google Slides allocates their speakerNotesObjectId.
       if (plan.postCreateNotes.length > 0) {
         progress(null, "Writing speaker notes for new slides");
         try {
-          const afterCreate = await getPresentation(token, document.presentationId!, signal);
+          const afterCreate = await getPresentation(token, document.presentationId!, signal, quotaProject);
           const createdSnap = snapshotOf(afterCreate, fresh.account, Date.now());
           const noteReqs: unknown[] = [];
           for (const item of plan.postCreateNotes) {
@@ -171,6 +243,7 @@ export const push: AppTask<GoogleSlides> = {
               document.presentationId!,
               { requests: noteReqs, ...(rev ? { writeControl: { requiredRevisionId: rev } } : {}) },
               signal,
+              quotaProject,
             );
           }
         } catch {
@@ -220,7 +293,7 @@ export const undoSend: AppTask<GoogleSlides> = {
     }
 
     progress(null, "Checking whether those slides changed since the send");
-    const { snapshot: fresh, token } = await read(document, signal, true);
+    const { snapshot: fresh, token, quotaProject } = await read(document, signal, true);
     const plan = planUndoSend(lastSend, fresh);
 
     if (plan.requests.length === 0) {
@@ -236,6 +309,7 @@ export const undoSend: AppTask<GoogleSlides> = {
         ...(fresh.revisionId ? { writeControl: { requiredRevisionId: fresh.revisionId } } : {}),
       },
       signal,
+      quotaProject,
     );
 
     let latest = fresh;

@@ -359,6 +359,8 @@ export interface GoogleSlides {
   version: 1;
   url: string | null;
   presentationId: string | null;
+  /** Optional Google Cloud quota project ID sent via x-goog-user-project for Slides API requests. */
+  quotaProject?: string | null;
   snapshot: Snapshot | null;
   changes: Change[];
   lastSend?: LastSend | null;
@@ -370,6 +372,7 @@ export function newDocument(): GoogleSlides {
     version: 1,
     url: null,
     presentationId: null,
+    quotaProject: null,
     snapshot: null,
     changes: [],
     lastSend: null,
@@ -383,6 +386,13 @@ export function presentationIdFromUrl(url: string): string | null {
   if (match) return match[1]!;
   if (/^[a-zA-Z0-9_-]{20,}$/.test(trimmed)) return trimmed;
   return null;
+}
+
+/** Extracts the slide objectId from a Google Slides URL (?slide=id.<id> or #slide=id.<id>). */
+export function slideIdFromUrl(url: string | null | undefined): string | null {
+  if (!url) return null;
+  const match = /[?#&]slide=id\.([a-zA-Z0-9_-]+)/.exec(url);
+  return match ? match[1]! : null;
 }
 
 export function normalizeHexColor(color: string): string {

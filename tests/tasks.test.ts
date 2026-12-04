@@ -190,4 +190,21 @@ describe("Google Slides tasks", () => {
     const summary = await signInTask.run(makeCtx(state, YOU));
     expect(summary).toContain("Signed in (ana@example.com)");
   });
+
+  test("surfaces quota project error when slides.googleapis.com requires x-goog-user-project and succeeds once set", async () => {
+    const { server } = setup(["ana@example.com"]);
+    server.requiredQuotaProject = "my-slides-gcp-proj";
+
+    const state = { doc: applyOperation(newDocument(), { op: "link", url: URL }, AGENT).document };
+    await expect(pull.run(makeCtx(state, AGENT))).rejects.toThrow("quota project");
+
+    state.doc = applyOperation(state.doc, { op: "setQuotaProject", project: "my-slides-gcp-proj" }, YOU).document;
+    const summary = await pull.run(makeCtx(state, YOU));
+    expect(summary).toContain("Q4 Product Launch");
+    expect(server.quotaProjectsSeen).toContain("my-slides-gcp-proj");
+
+    state.doc = applyOperation(state.doc, { op: "setText", slide: 1, element: "title", text: "Quota Works" }, YOU).document;
+    const pushSummary = await push.run(makeCtx(state, YOU));
+    expect(pushSummary).toContain("Sent 1 change");
+  });
 });

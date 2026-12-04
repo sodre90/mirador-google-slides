@@ -126,6 +126,7 @@ export function describeDocument(doc: GoogleSlides): string {
   lines.push('- { "op": "addTextBox", "slide": 1, "text": "Footnote", "x": 40, "y": 340, "w": 300, "h": 40, "fontSize": 12, "fill": "#fef7e0" }');
   lines.push('- { "op": "deleteElement", "slide": 1, "element": "<objectId>" } | { "op": "setBackground", "slide": 1, "color": "#f8f9fa" }');
   lines.push('- { "op": "comment", "slide": 1, "content": "Tighten the subtitle" } | { "op": "reply", "commentId": "<id>", "content": "Done" } | { "op": "resolveComment", "commentId": "<id>" }');
+  lines.push('- { "op": "setQuotaProject", "project": "<gcp-project-id>" } (if Slides API requires an explicit Google Cloud quota project)');
   lines.push('- { "op": "drop", "id": "c1" }');
   lines.push("Only the user can approve changes and send them to Google Slides.");
 

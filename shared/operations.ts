@@ -38,6 +38,7 @@ export function parseDocument(text: string): GoogleSlides {
     version: 1,
     url: typeof raw.url === "string" ? raw.url : null,
     presentationId: typeof raw.presentationId === "string" ? raw.presentationId : null,
+    quotaProject: typeof raw.quotaProject === "string" && raw.quotaProject.trim() ? raw.quotaProject.trim() : null,
     snapshot: raw.snapshot ?? null,
     changes: Array.isArray(raw.changes) ? raw.changes : [],
     lastSend: raw.lastSend ?? null,
@@ -164,6 +165,18 @@ export function applyOperation(
         lastSend: same ? doc.lastSend : null,
       };
       return commit(next, `Linked presentation ${id}`);
+    }
+
+    case "setQuotaProject": {
+      if (op.project !== null && op.project !== undefined && typeof op.project !== "string") {
+        throw new Error('setQuotaProject requires "project" as a Google Cloud project ID string or null.');
+      }
+      const trimmed = typeof op.project === "string" ? op.project.trim() : "";
+      const project = trimmed || null;
+      return commit(
+        { ...doc, quotaProject: project },
+        project ? `Set Google Cloud quota project to ${project}` : "Cleared Google Cloud quota project override",
+      );
     }
 
     case "setText": {

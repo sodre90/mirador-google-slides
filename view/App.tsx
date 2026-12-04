@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { AppDocumentState } from "../mirador/api.ts";
 import { changeSlideId, elementLabel, projectDeck, slideDisplayTitle, type ProjectedShapeElement } from "../shared/deck.ts";
-import type { Change, GoogleSlides, ParagraphAlign } from "../shared/document.ts";
+import { slideIdFromUrl, type Change, type GoogleSlides, type ParagraphAlign } from "../shared/document.ts";
 import { SIGN_IN } from "../shared/sign-in.ts";
 import { Filmstrip } from "./Filmstrip.tsx";
 import { Sidebar } from "./Sidebar.tsx";
@@ -15,8 +15,9 @@ export function App({ state }: { state: AppDocumentState<GoogleSlides> }) {
   const busy = task?.state === "running";
 
   const [urlInput, setUrlInput] = useState(doc.url ?? "");
+  const [quotaInput, setQuotaInput] = useState(doc.quotaProject ?? "");
   const [menuOpen, setMenuOpen] = useState(false);
-  const [selectedSlideId, setSelectedSlideId] = useState<string>("");
+  const [selectedSlideId, setSelectedSlideId] = useState<string>(() => slideIdFromUrl(doc.url) ?? "");
   const [selectedElementId, setSelectedElementId] = useState<string | null>(null);
   const [activeChangeId, setActiveChangeId] = useState<string | null>(null);
   const [showDiffs, setShowDiffs] = useState(true);
@@ -28,7 +29,7 @@ export function App({ state }: { state: AppDocumentState<GoogleSlides> }) {
   const [narrow, setNarrow] = useState(() => typeof window !== "undefined" && window.matchMedia("(max-width: 680px)").matches);
   const [sheetOpen, setSheetOpen] = useState(false);
   const [dismissedRunId, setDismissedRunId] = useState<number | null>(null);
-  const pendingPullRef = useRef<{ url: string } | null>(null);
+  const pendingPullRef = useRef<{ url?: string; quotaProject?: string | null } | null>(null);
 
   const deck = useMemo(() => (doc.snapshot ? projectDeck(doc.snapshot, doc.changes) : null), [doc.snapshot, doc.changes]);
 
@@ -46,16 +47,25 @@ export function App({ state }: { state: AppDocumentState<GoogleSlides> }) {
 
   useEffect(() => {
     setUrlInput(doc.url ?? "");
+    const linkedSlide = slideIdFromUrl(doc.url);
+    if (linkedSlide) setSelectedSlideId(linkedSlide);
   }, [doc.url]);
+
+  useEffect(() => {
+    setQuotaInput(doc.quotaProject ?? "");
+  }, [doc.quotaProject]);
 
   useEffect(() => {
     const pending = pendingPullRef.current;
     if (!pending || busy) return;
-    if (doc.url === pending.url && doc.presentationId) {
+    if (pending.url !== undefined && doc.url === pending.url && doc.presentationId) {
+      pendingPullRef.current = null;
+      window.mirador.run("pull");
+    } else if (pending.quotaProject !== undefined && (doc.quotaProject ?? null) === pending.quotaProject && doc.presentationId) {
       pendingPullRef.current = null;
       window.mirador.run("pull");
     }
-  }, [doc.url, doc.presentationId, busy]);
+  }, [doc.url, doc.presentationId, doc.quotaProject, busy]);
 
   useEffect(() => {
     const mq = window.matchMedia("(max-width: 680px)");
@@ -189,8 +199,23 @@ export function App({ state }: { state: AppDocumentState<GoogleSlides> }) {
     await window.mirador.prompt(promptText);
   };
 
+  const applyQuotaProjectAndPull = () => {
+    const trimmed = quotaInput.trim() || null;
+    if ((doc.quotaProject ?? null) === trimmed) {
+      window.mirador.run("pull");
+      return;
+    }
+    pendingPullRef.current = { quotaProject: trimmed };
+    window.mirador.apply({ op: "setQuotaProject", project: trimmed });
+  };
+
+  const taskNeedsQuotaProject =
+    task?.state === "failed" &&
+    Boolean(task.problem && /quota project|slides\.googleapis\.com/i.test(task.problem));
+
   const taskNeedsSignIn =
     task?.state === "failed" &&
+    !taskNeedsQuotaProject &&
     Boolean(task.problem && /sign in|reauthentication|gcloud|account/i.test(task.problem));
 
   const currentSlideIdx = deck && currentSlide ? deck.slides.findIndex((s) => s.objectId === currentSlide.objectId) : -1;
@@ -294,6 +319,27 @@ export function App({ state }: { state: AppDocumentState<GoogleSlides> }) {
       {task && task.state === "failed" && task.problem && (
         <div className="problem row">
           <span>{task.problem}</span>
+          {taskNeedsQuotaProject && (
+            <div className="row">
+              <input
+                aria-label="Google Cloud quota project"
+                placeholder="gcp-project-id"
+                value={quotaInput}
+                onChange={(e) => setQuotaInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") applyQuotaProjectAndPull();
+                }}
+              />
+              <button
+                type="button"
+                className="primary"
+                disabled={busy || !quotaInput.trim()}
+                onClick={applyQuotaProjectAndPull}
+              >
+                Use project & retry
+              </button>
+            </div>
+          )}
           {taskNeedsSignIn && (
             <button type="button" className="primary" onClick={() => window.mirador.run("sign-in")}>
               {SIGN_IN}

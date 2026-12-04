@@ -3,7 +3,7 @@ import type { AppAuthor } from "../mirador/api.ts";
 import { snapshotOf } from "../shared/convert.ts";
 import { projectDeck } from "../shared/deck.ts";
 import { describeDocument } from "../shared/describe.ts";
-import { newDocument, presentationIdFromUrl, type GoogleSlides } from "../shared/document.ts";
+import { newDocument, presentationIdFromUrl, slideIdFromUrl, type GoogleSlides } from "../shared/document.ts";
 import { applyOperation, parseDocument } from "../shared/operations.ts";
 import { makePresentationFixture } from "./fake-slides.ts";
 
@@ -27,6 +27,9 @@ describe("presentationIdFromUrl", () => {
     );
     expect(presentationIdFromUrl("1AbCdEfGhIjKlMnOpQrStUvWxYz")).toBe("1AbCdEfGhIjKlMnOpQrStUvWxYz");
     expect(presentationIdFromUrl("https://example.com/nope")).toBeNull();
+    expect(slideIdFromUrl("https://docs.google.com/presentation/d/abc/edit?slide=id.h5bf1_0_123#slide=id.h5bf1_0_123")).toBe("h5bf1_0_123");
+    expect(slideIdFromUrl("https://docs.google.com/presentation/d/abc/edit#slide=id.g99")).toBe("g99");
+    expect(slideIdFromUrl("https://docs.google.com/presentation/d/abc/edit")).toBeNull();
   });
 });
 
