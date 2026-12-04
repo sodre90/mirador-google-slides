@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState, type CSSProperties, type MouseEvent, type ReactNode } from "react";
 import type { ProjectedElement, ProjectedShapeElement, ProjectedSlide, ProjectedTableCell, ProjectedTableElement } from "../shared/deck.ts";
 import type { Bounds, PageSize, ParagraphAlign, TextStyle, VerticalAlign } from "../shared/document.ts";
+import type { MarkTarget } from "../shared/marks.ts";
+import { cellBoxesOf, type CellBox } from "../shared/table-geometry.ts";
+import { MarkLayer, type ShownMark } from "./MarkLayer.tsx";
 import { usePictureUrl } from "./pictures.ts";
 
 interface SlideCanvasProps {
@@ -14,6 +17,10 @@ interface SlideCanvasProps {
   onSelectElement?(elementId: string | null): void;
   onCommitShapeText?(elementId: string, text: string): void;
   onCommitTableCell?(tableId: string, row: number, col: number, text: string): void;
+  marks?: ShownMark[];
+  /** In mark mode a press on the slide marks a place instead of selecting or editing what's there. */
+  marking?: boolean;
+  onMark?(target: MarkTarget): void;
 }
 
 /** Google's default text insets: 0.1 in at the sides, 0.05 in at the top and bottom. */
@@ -67,53 +74,6 @@ function backdropOf(slide: ProjectedSlide, index: number, slideBackground: strin
   return (under?.kind === "shape" && under.fill) || slideBackground;
 }
 
-const sum = (values: number[]) => values.reduce((total, value) => total + value, 0);
-const offsetsOf = (sizes: number[]) => sizes.map((_, index) => sum(sizes.slice(0, index)));
-const sizesOrEven = (sizes: number[] | undefined, count: number) => (sizes?.length === count && sum(sizes) > 0 ? sizes : Array.from({ length: count }, () => 1));
-
-interface CellBox {
-  row: number;
-  col: number;
-  cell: ProjectedTableCell | undefined;
-  /** Edges as fractions of the table's width and height. */
-  left: number;
-  top: number;
-  width: number;
-  height: number;
-}
-
-function cellBoxesOf(table: ProjectedTableElement): CellBox[] {
-  const widths = sizesOrEven(table.columnWidths, table.cols);
-  const heights = sizesOrEven(table.rowHeights, table.rows);
-  const lefts = offsetsOf(widths);
-  const tops = offsetsOf(heights);
-  const cellAt = new Map(table.cells.map((cell) => [`${cell.row},${cell.col}`, cell]));
-  const mergedAway = new Set(
-    table.cells.flatMap((cell) =>
-      Array.from({ length: cell.rowSpan ?? 1 }, (_, dr) =>
-        Array.from({ length: cell.colSpan ?? 1 }, (_, dc) => `${cell.row + dr},${cell.col + dc}`).filter((key) => key !== `${cell.row},${cell.col}`),
-      ).flat(),
-    ),
-  );
-  return heights.flatMap((_, row) =>
-    widths.flatMap((_, col) => {
-      if (mergedAway.has(`${row},${col}`)) return [];
-      const cell = cellAt.get(`${row},${col}`);
-      return [
-        {
-          row,
-          col,
-          cell,
-          left: lefts[col]! / sum(widths),
-          top: tops[row]! / sum(heights),
-          width: sum(widths.slice(col, col + (cell?.colSpan ?? 1))) / sum(widths),
-          height: sum(heights.slice(row, row + (cell?.rowSpan ?? 1))) / sum(heights),
-        },
-      ];
-    }),
-  );
-}
-
 const fraction = (part: number) => `${part * 100}%`;
 const classes = (...names: Array<string | false | null | undefined>) => names.filter(Boolean).join(" ");
 const pendingClassOf = (author: "you" | "agent" | undefined) => (author ? (author === "you" ? "pending-yours" : "pending-agent") : undefined);
@@ -139,6 +99,33 @@ function Diff({ before, after, emptyLabel }: { before: string; after: string; em
   );
 }
 
+function MarkBox({ mark, style, thumbnail }: { mark: ShownMark; style: CSSProperties; thumbnail: boolean }) {
+  return (
+    <div className={classes("mark-box", mark.draft ? "draft" : "open")} style={style} data-mark={thumbnail ? undefined : mark.number}>
+      {!thumbnail && (
+        <span className="mark-tab">
+          <span className="mark-number" title={mark.note}>
+            {mark.number}
+          </span>
+          {mark.onRemove && (
+            <button
+              type="button"
+              className="mark-remove"
+              aria-label={`Remove mark ${mark.number}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                mark.onRemove!();
+              }}
+            >
+              ×
+            </button>
+          )}
+        </span>
+      )}
+    </div>
+  );
+}
+
 /** Text a screen reader and a search find on a slide drawn by Google, where the picture shows it. */
 const HitText = ({ text }: { text: string }) => (text ? <span className="hit-text">{shownText(text)}</span> : null);
 
@@ -153,6 +140,9 @@ export function SlideCanvas({
   onSelectElement,
   onCommitShapeText,
   onCommitTableCell,
+  marks = [],
+  marking = false,
+  onMark,
 }: SlideCanvasProps) {
   const surfaceRef = useRef<HTMLDivElement | null>(null);
   const [scale, setScale] = useState(thumbnail ? 0.2 : 1);
@@ -320,7 +310,7 @@ export function SlideCanvas({
     );
   };
 
-  const renderCell = (table: ProjectedTableElement, box: CellBox, tableBackdrop: string) => {
+  const renderCell = (table: ProjectedTableElement, box: CellBox<ProjectedTableCell>, tableBackdrop: string) => {
     const { row, col, cell } = box;
     const text = cell?.text ?? "";
     const isEditing = !thumbnail && editingCell?.tableId === table.objectId && editingCell.row === row && editingCell.col === col;
@@ -442,6 +432,7 @@ export function SlideCanvas({
         thumbnail ? "thumb" : "stage",
         pictured ? "pictured" : "drawn",
         slide.deletedBy && "slide-deleted",
+        marking && !thumbnail && "marking",
         (slide.addedBy || slide.duplicatedBy) && "slide-added",
       )}
       style={{ aspectRatio: `${pageSize.widthPt} / ${pageSize.heightPt}`, backgroundColor: slideBackground }}
@@ -467,6 +458,10 @@ export function SlideCanvas({
         </div>
       )}
       {slide.deletedBy && !thumbnail && <div className="slide-deleted-banner">Pending delete</div>}
+      {marking && !thumbnail && onMark && <MarkLayer slide={slide} pageSize={pageSize} boxStyle={boxOf} onMark={onMark} />}
+      {marks.map((mark) => (
+        <MarkBox key={mark.key} mark={mark} style={boxOf(mark.box)} thumbnail={thumbnail} />
+      ))}
     </div>
   );
 }

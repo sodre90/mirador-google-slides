@@ -372,6 +372,20 @@ export interface LastSend {
   entries: SentUndoEntry[];
 }
 
+/** A place on a slide the user pointed at for the agent, with what they asked about it. */
+export interface SlideMark {
+  /** "m1", "m2", …: the user sees the number on the slide and writes it in their message. */
+  id: string;
+  slideId: string;
+  /** In points on the slide. */
+  box: Bounds;
+  /** The element the user clicked, when they marked one rather than dragging a box. */
+  elementId?: string;
+  cell?: { row: number; col: number };
+  note: string;
+  done: boolean;
+}
+
 export interface GoogleSlides {
   version: 1;
   url: string | null;
@@ -382,6 +396,9 @@ export interface GoogleSlides {
   changes: Change[];
   lastSend?: LastSend | null;
   nextId: number;
+  marks: SlideMark[];
+  /** The number the next mark gets, so a removed mark's number is never used again. */
+  nextMark: number;
 }
 
 export function newDocument(): GoogleSlides {
@@ -394,6 +411,8 @@ export function newDocument(): GoogleSlides {
     changes: [],
     lastSend: null,
     nextId: 1,
+    marks: [],
+    nextMark: 1,
   };
 }
 

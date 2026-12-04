@@ -8,6 +8,7 @@ import {
   slideDisplayTitle,
   type ProjectedDeck,
 } from "./deck.ts";
+import { describeMarkPlace, markNumber, MAX_MARKED_SLIDES_PER_MESSAGE, MAX_MARKS_PER_MESSAGE } from "./marks.ts";
 import {
   newDocument,
   normalizeHexColor,
@@ -20,6 +21,7 @@ import {
   type LastSend,
   type ParagraphAlign,
   type PredefinedLayout,
+  type SlideMark,
   type Snapshot,
   type TextFormatPatch,
 } from "./document.ts";
@@ -43,6 +45,8 @@ export function parseDocument(text: string): GoogleSlides {
     changes: Array.isArray(raw.changes) ? raw.changes : [],
     lastSend: raw.lastSend ?? null,
     nextId: typeof raw.nextId === "number" && Number.isInteger(raw.nextId) && raw.nextId >= 1 ? raw.nextId : 1,
+    marks: Array.isArray(raw.marks) ? raw.marks : [],
+    nextMark: typeof raw.nextMark === "number" && Number.isInteger(raw.nextMark) && raw.nextMark >= 1 ? raw.nextMark : 1,
   };
 }
 
@@ -121,6 +125,44 @@ function finiteNumber(val: unknown, fallback: number, name: string): number {
   return Math.round(val * 10) / 10;
 }
 
+function parseMarkBox(raw: unknown, pageW: number, pageH: number): Bounds {
+  if (!raw || typeof raw !== "object") throw new Error('Each mark needs a "box": { "x", "y", "w", "h" } in points on the slide.');
+  const box = raw as Record<string, unknown>;
+  const [x, y, w, h] = ["x", "y", "w", "h"].map((key) => {
+    const value = box[key];
+    if (typeof value !== "number" || !Number.isFinite(value)) throw new Error(`A mark's box needs "${key}" as a number of points.`);
+    return value;
+  }) as [number, number, number, number];
+  const left = Math.max(0, Math.min(pageW, x));
+  const top = Math.max(0, Math.min(pageH, y));
+  const right = Math.max(left, Math.min(pageW, x + w));
+  const bottom = Math.max(top, Math.min(pageH, y + h));
+  if (right - left < 1 || bottom - top < 1) throw new Error("A mark's box must cover some of the slide.");
+  const round = (pt: number) => Math.round(pt * 10) / 10;
+  return { x: round(left), y: round(top), w: round(right - left), h: round(bottom - top) };
+}
+
+function parseMarkCell(raw: unknown): { row: number; col: number } | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const cell = raw as Record<string, unknown>;
+  if (!Number.isInteger(cell.row) || !Number.isInteger(cell.col)) throw new Error('A mark\'s "cell" needs whole-number "row" and "col".');
+  return { row: cell.row as number, col: cell.col as number };
+}
+
+/** "m3", "3" and 3 all name mark m3. */
+function markIdOf(raw: unknown): string {
+  if (typeof raw === "number" && Number.isInteger(raw)) return `m${raw}`;
+  if (typeof raw === "string" && /^m?\d+$/.test(raw.trim())) return `m${raw.trim().replace(/^m/, "")}`;
+  throw new Error('Name the mark as "mark": "m3".');
+}
+
+function existingMark(doc: GoogleSlides, raw: unknown): SlideMark {
+  const id = markIdOf(raw);
+  const mark = doc.marks.find((candidate) => candidate.id === id);
+  if (!mark) throw new Error(`There is no mark ${id}; the marks are ${doc.marks.map((item) => item.id).join(", ") || "none yet"}.`);
+  return mark;
+}
+
 export function applyOperation(
   doc: GoogleSlides,
   operation: unknown,
@@ -163,6 +205,7 @@ export function applyOperation(
         snapshot: same ? doc.snapshot : null,
         changes: same ? doc.changes : [],
         lastSend: same ? doc.lastSend : null,
+        marks: same ? doc.marks : [],
       };
       return commit(next, `Linked presentation ${id}`);
     }
@@ -667,6 +710,54 @@ export function applyOperation(
         return true;
       });
       return commit({ ...doc, changes }, `Dropped ${op.id}`);
+    }
+
+    case "mark": {
+      const { snapshot, deck } = requireSnapshot(doc);
+      if (typeof op.note !== "string" || !op.note.trim()) throw new Error('A mark needs a "note": what the agent should do there.');
+      if (!Array.isArray(op.marks) || op.marks.length === 0) throw new Error('mark needs "marks": a list of { "slide", "box", "element"?, "cell"? }.');
+      if (op.marks.length > MAX_MARKS_PER_MESSAGE) throw new Error(`At most ${MAX_MARKS_PER_MESSAGE} marks go in one message.`);
+      const note = op.note.trim();
+      const marks: SlideMark[] = op.marks.map((raw, index) => {
+        const item = (raw ?? {}) as Record<string, unknown>;
+        const slide = resolveSlide(deck, parseSlideRef(item.slide));
+        const box = parseMarkBox(item.box, snapshot.pageSize.widthPt, snapshot.pageSize.heightPt);
+        const elementId = typeof item.element === "string" && item.element.trim() ? item.element.trim() : undefined;
+        if (elementId && !slide.elements.some((el) => el.objectId === elementId)) {
+          throw new Error(`Slide ${slide.slideNumber ?? slide.objectId} has no element ${elementId}.`);
+        }
+        const cell = parseMarkCell(item.cell);
+        return {
+          id: `m${doc.nextMark + index}`,
+          slideId: slide.objectId,
+          box,
+          ...(elementId ? { elementId } : {}),
+          ...(elementId && cell ? { cell } : {}),
+          note,
+          done: false,
+        };
+      });
+      if (new Set(marks.map((mark) => mark.slideId)).size > MAX_MARKED_SLIDES_PER_MESSAGE) {
+        throw new Error(`Marks on at most ${MAX_MARKED_SLIDES_PER_MESSAGE} slides go in one message.`);
+      }
+      const named = marks.map((mark) => `${mark.id} ${describeMarkPlace(deck, mark)}`).join("; ");
+      return commit(
+        { ...doc, marks: [...doc.marks, ...marks], nextMark: doc.nextMark + marks.length },
+        `Marked ${named}: ${note}`,
+        marks.map((mark) => `marks.${mark.id}`),
+      );
+    }
+
+    case "markDone": {
+      const mark = existingMark(doc, op.mark);
+      const done = op.done !== false;
+      const marks = doc.marks.map((candidate) => (candidate === mark ? { ...mark, done } : candidate));
+      return commit({ ...doc, marks }, done ? `Marked ${mark.id} done` : `Opened ${mark.id} again`, [`marks.${mark.id}`]);
+    }
+
+    case "removeMark": {
+      const mark = existingMark(doc, op.mark);
+      return commit({ ...doc, marks: doc.marks.filter((candidate) => candidate !== mark) }, `Removed mark ${markNumber(mark)}`, [`marks.${mark.id}`]);
     }
 
     case "pulled": {

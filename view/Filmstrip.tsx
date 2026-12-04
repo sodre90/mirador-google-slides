@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { slideDisplayTitle, type ProjectedDeck, type ProjectedSlide } from "../shared/deck.ts";
 import type { PageSize, PredefinedLayout } from "../shared/document.ts";
+import type { ShownMark } from "./MarkLayer.tsx";
 import { SlideCanvas } from "./SlideCanvas.tsx";
 
 interface FilmstripProps {
@@ -8,6 +9,7 @@ interface FilmstripProps {
   pageSize: PageSize;
   selectedSlideId: string;
   busy: boolean;
+  marksOf(slideId: string): ShownMark[];
   onSelectSlide(slideId: string): void;
   onAddSlide(layout: PredefinedLayout, at1: number): void;
   onDuplicateSlide(slideId: string): void;
@@ -29,6 +31,7 @@ export function Filmstrip({
   pageSize,
   selectedSlideId,
   busy,
+  marksOf,
   onSelectSlide,
   onAddSlide,
   onDuplicateSlide,
@@ -138,7 +141,7 @@ export function Filmstrip({
               >
                 <span className="thumb-num">{slide.slideNumber ?? "–"}</span>
                 <div className="thumb-card">
-                  <SlideCanvas slide={slide} pageSize={pageSize} thumbnail showDiffs={false} />
+                  <SlideCanvas slide={slide} pageSize={pageSize} thumbnail showDiffs={false} marks={marksOf(slide.objectId)} />
                   {badgeFor(slide)}
                 </div>
                 <span className="thumb-caption" title={title}>

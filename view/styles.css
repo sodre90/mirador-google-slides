@@ -739,6 +739,129 @@ textarea {
   z-index: 5;
 }
 
+/* Marks the user puts on a slide for the agent */
+.mark-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 8;
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.slide-surface.marking.stage {
+  box-shadow: 0 4px 20px rgba(219, 39, 119, 0.22), 0 0 0 2px #db2777;
+}
+
+.mark-box {
+  position: absolute;
+  box-sizing: border-box;
+  border: 2px solid #db2777;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.9), 0 0 0 2px rgba(0, 0, 0, 0.35);
+  pointer-events: none;
+  z-index: 9;
+}
+
+.mark-box.draft {
+  border-style: dashed;
+  background: rgba(219, 39, 119, 0.08);
+}
+
+.mark-box.drawing {
+  border-style: dashed;
+  background: rgba(219, 39, 119, 0.12);
+}
+
+.slide-surface.thumb .mark-box {
+  border-width: 1px;
+  box-shadow: none;
+}
+
+.mark-tab {
+  position: absolute;
+  top: -2px;
+  left: -2px;
+  display: inline-flex;
+  align-items: stretch;
+  pointer-events: auto;
+  font: 700 12px/1 system-ui, sans-serif;
+}
+
+.mark-number {
+  background: #db2777;
+  color: #fff;
+  padding: 3px 6px;
+  min-width: 10px;
+  text-align: center;
+  cursor: default;
+}
+
+.mark-remove {
+  border: none;
+  border-radius: 0;
+  background: light-dark(#fdf2f8, #3b1228);
+  color: #be185d;
+  padding: 0 5px;
+  font: inherit;
+  cursor: pointer;
+}
+
+.mark-remove:hover {
+  background: #db2777;
+  color: #fff;
+}
+
+.mark-drafts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.mark-drafts li {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 2px 4px 2px 2px;
+  border: 1px solid #db2777;
+  border-radius: 999px;
+  font-size: 12px;
+}
+
+.mark-drafts .mark-number {
+  border: none;
+  background: #db2777;
+  color: #fff;
+  border-radius: 999px;
+  padding: 2px 6px;
+  font: 700 12px/1 system-ui, sans-serif;
+  cursor: pointer;
+}
+
+.problem-text {
+  color: light-dark(#b3261e, #f6aea9);
+}
+
+.mark-drafts .mark-place {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mark-drafts button {
+  border: none;
+  background: none;
+  padding: 0 4px;
+  cursor: pointer;
+}
+
+.mark-hint {
+  margin: 0;
+  font-size: 12px;
+}
+
 /* Slide image placeholder */
 .slide-image {
   display: flex;

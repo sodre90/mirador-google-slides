@@ -335,6 +335,78 @@ test("user can undo last send, manage comments, and ask agent about a slide", as
   await expect.poll(() => readFileSync(join(host.root, "prompts"), "utf8")).toContain("Make this punchier");
 });
 
+async function dragAcross(page: Page, area: { x: number; y: number; width: number; height: number }, from: [number, number], to: [number, number]) {
+  await page.mouse.move(area.x + area.width * from[0], area.y + area.height * from[1]);
+  await page.mouse.down();
+  await page.mouse.move(area.x + area.width * to[0], area.y + area.height * to[1], { steps: 6 });
+  await page.mouse.up();
+}
+
+async function clickMiddleOf(page: Page, target: { boundingBox(): Promise<{ x: number; y: number; width: number; height: number } | null> }) {
+  const box = (await target.boundingBox())!;
+  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+}
+
+test("user marks places on two slides and sends them in one message with the slides' pictures", async ({ page }) => {
+  const conv = await startWithTheAgent(page);
+  await tool(conv, "app_open", { app: "google-slides", file: "marks.gslides" });
+  await tool(conv, "apply", { op: { op: "link", url: URL } });
+  await tool(conv, "app_run", { task: "pull" });
+
+  const frame = view(page);
+  await expect.poll(() => frame.locator(".stage .slide-picture").evaluate(pictureLoaded)).toBe(true);
+  const markToggle = frame.getByRole("button", { name: "Mark", exact: true });
+  await markToggle.click();
+  await expect(markToggle).toHaveAttribute("aria-pressed", "true");
+  await expect(frame.locator(".mark-hint")).toContainText("Drag a box");
+
+  // A drag draws a box on Slide 1.
+  await dragAcross(page, (await frame.getByTestId("mark-layer").boundingBox())!, [0.05, 0.7], [0.35, 0.95]);
+  await expect(frame.locator('.stage [data-mark="1"]')).toHaveClass(/draft/);
+
+  // On Slide 2 a click marks the title, and a click in the table marks just that cell.
+  await frame.locator('[data-slide-id="slide_2"]').click();
+  await clickMiddleOf(page, frame.locator('[data-element-id="s2_title"]'));
+  await clickMiddleOf(page, frame.locator('[data-element-id="s2_table"] [data-table-cell="1,1"]'));
+  await expect(frame.locator(".stage .mark-box")).toHaveCount(2);
+  await expect(frame.locator('[data-slide-id="slide_1"] .mark-box')).toHaveCount(1);
+
+  const drafts = frame.getByRole("list", { name: "Marks to send" }).getByRole("listitem");
+  await expect(drafts).toHaveText([/1\s*Slide 1 · box/, /2\s*Slide 2 · “Key Metrics”/, /3\s*Slide 2 · table cell 2, 2/]);
+  await frame.getByRole("button", { name: "Remove mark 1" }).first().click();
+  await expect(drafts).toHaveCount(2);
+  await frame.locator('[data-slide-id="slide_1"]').click();
+  await dragAcross(page, (await frame.getByTestId("mark-layer").boundingBox())!, [0.05, 0.7], [0.35, 0.95]);
+  await expect(drafts).toHaveCount(3);
+
+  await frame.getByLabel("What the agent should do with the marks").fill("Make these stand out");
+  await frame.getByRole("button", { name: "Send marks to agent" }).click();
+
+  const promptOf = () => readFileSync(join(host.root, "prompts"), "utf8");
+  await expect.poll(promptOf).toContain("Make these stand out");
+  const sent = promptOf();
+  expect(sent).toContain("- Mark 1 (m1) on Slide 2 “Key Metrics” [slide_2]: title [s2_title] “Key Metrics”");
+  expect(sent).toContain("- Mark 2 (m2) on Slide 2 “Key Metrics” [slide_2]: the cell { row: 1, col: 1 } of table [s2_table] “68”");
+  expect(sent).toMatch(/- Mark 3 \(m3\) on Slide 1 “Q4 Product Launch” \[slide_1\]: a box at/);
+  expect(sent).toContain("Attached: Google's picture of Slide 2 and Slide 1");
+  expect(sent.match(/\[image:image\/png:\d+\]/g)).toHaveLength(2);
+
+  // The marks stay on the slides, numbered, until the agent marks them done.
+  await expect(markToggle).toHaveAttribute("aria-pressed", "false");
+  await expect(frame.locator('.stage [data-mark="3"]')).toHaveClass(/open/);
+  const stateText = await tool(conv, "app_state", {});
+  expect(stateText).toContain("## Marks the user made, open first");
+  expect(stateText).toContain('- m2 on Slide 2 “Key Metrics” [slide_2]: the cell { row: 1, col: 1 } of table [s2_table] “68”');
+
+  await frame.locator('[data-slide-id="slide_2"]').click();
+  await expect(frame.locator(".stage .mark-box.open")).toHaveCount(2);
+  await tool(conv, "apply", { op: { op: "markDone", mark: "m1" } });
+  await expect(frame.locator('.stage [data-mark="1"]')).toHaveCount(0);
+  await frame.getByRole("button", { name: "Remove mark 2" }).click();
+  await expect(frame.locator(".stage .mark-box")).toHaveCount(0);
+  expect(await tool(conv, "app_state", {})).not.toContain("- m2 ");
+});
+
 test.describe("phone / narrow layout", () => {
   test.use({ hasTouch: true, viewport: { width: 1000, height: 900 } });
 

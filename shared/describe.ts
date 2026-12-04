@@ -1,5 +1,6 @@
 import { changeSummary, elementLabel, projectDeck, slideDisplayTitle } from "./deck.ts";
 import type { GoogleSlides } from "./document.ts";
+import { describeMarkPlace } from "./marks.ts";
 
 export function describeDocument(doc: GoogleSlides): string {
   const lines: string[] = [];
@@ -103,6 +104,15 @@ export function describeDocument(doc: GoogleSlides): string {
     }
   }
 
+  if (doc.marks.length > 0) {
+    const marks = doc.marks.toSorted((a, b) => Number(a.done) - Number(b.done));
+    lines.push("");
+    lines.push("## Marks the user made, open first");
+    for (const mark of marks) {
+      lines.push(`- ${mark.id}${mark.done ? " (done)" : ""} ${describeMarkPlace(deck, mark)} — ${JSON.stringify(mark.note)}`);
+    }
+  }
+
   lines.push("");
   if (doc.changes.length === 0) {
     lines.push("## Pending changes\nNone.");
@@ -133,6 +143,7 @@ export function describeDocument(doc: GoogleSlides): string {
   lines.push('- { "op": "comment", "slide": 1, "content": "Tighten the subtitle" } | { "op": "reply", "commentId": "<id>", "content": "Done" } | { "op": "resolveComment", "commentId": "<id>" }');
   lines.push('- { "op": "setQuotaProject", "project": "<gcp-project-id>" } (if Slides API requires an explicit Google Cloud quota project)');
   lines.push('- { "op": "drop", "id": "c1" }');
+  lines.push('- { "op": "markDone", "mark": "m1" } once you\'ve dealt with a mark the user made ("done": false opens it again) | { "op": "removeMark", "mark": "m1" }');
   lines.push("Only the user can approve changes and send them to Google Slides.");
 
   return lines.join("\n");

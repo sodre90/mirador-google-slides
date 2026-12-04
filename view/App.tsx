@@ -2,13 +2,23 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { AppDocumentState } from "../mirador/api.ts";
 import { changeSlideId, elementLabel, projectDeck, slideDisplayTitle, type ProjectedShapeElement } from "../shared/deck.ts";
 import { slideIdFromUrl, type Change, type GoogleSlides, type ParagraphAlign } from "../shared/document.ts";
+import { markLabel, markMessage, markNumber, MAX_MARKED_SLIDES_PER_MESSAGE, MAX_MARKS_PER_MESSAGE, type MarkTarget } from "../shared/marks.ts";
 import { SIGN_IN } from "../shared/sign-in.ts";
 import { Filmstrip } from "./Filmstrip.tsx";
+import type { ShownMark } from "./MarkLayer.tsx";
+import { markedPicture } from "./marked-picture.ts";
 import { Sidebar } from "./Sidebar.tsx";
 import { SlideCanvas } from "./SlideCanvas.tsx";
 
 const BG_SWATCHES = ["#ffffff", "#f8f9fa", "#fef7e0", "#e8f0fe", "#e6f4ea", "#1f2937"];
 const TEXT_SWATCHES = ["#1f1f1f", "#1a73e8", "#188038", "#b3261e", "#ffffff"];
+
+interface DraftMark extends MarkTarget {
+  key: number;
+  slideId: string;
+}
+
+const distinct = <T,>(values: T[]) => [...new Set(values)];
 
 export function App({ state }: { state: AppDocumentState<GoogleSlides> }) {
   const { document: doc, problem, task } = state;
@@ -29,6 +39,11 @@ export function App({ state }: { state: AppDocumentState<GoogleSlides> }) {
   const [narrow, setNarrow] = useState(() => typeof window !== "undefined" && window.matchMedia("(max-width: 680px)").matches);
   const [sheetOpen, setSheetOpen] = useState(false);
   const [dismissedRunId, setDismissedRunId] = useState<number | null>(null);
+  const [marking, setMarking] = useState(false);
+  const [draftMarks, setDraftMarks] = useState<DraftMark[]>([]);
+  const [markProblem, setMarkProblem] = useState<string | null>(null);
+  const [sendingMarks, setSendingMarks] = useState(false);
+  const draftKeyRef = useRef(0);
   const pendingPullRef = useRef<{ url?: string; quotaProject?: string | null } | null>(null);
 
   const deck = useMemo(() => (doc.snapshot ? projectDeck(doc.snapshot, doc.changes) : null), [doc.snapshot, doc.changes]);
@@ -121,6 +136,12 @@ export function App({ state }: { state: AppDocumentState<GoogleSlides> }) {
       if (target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
 
+      if (e.key === "Escape" && marking) {
+        e.preventDefault();
+        setMarking(false);
+        return;
+      }
+
       if (deck && currentSlide && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
         const idx = deck.slides.findIndex((s) => s.objectId === currentSlide.objectId);
         if (idx !== -1) {
@@ -152,7 +173,7 @@ export function App({ state }: { state: AppDocumentState<GoogleSlides> }) {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [deck, currentSlide, doc.changes, activeChangeId, busy]);
+  }, [deck, currentSlide, doc.changes, activeChangeId, busy, marking]);
 
   const applyLinkAndPull = () => {
     const trimmed = urlInput.trim();
@@ -197,6 +218,105 @@ export function App({ state }: { state: AppDocumentState<GoogleSlides> }) {
     setAskQuestion("");
     setAskOpen(false);
     await window.mirador.prompt(promptText);
+  };
+
+  const draftNumber = (index: number) => String(doc.nextMark + index);
+
+  const addDraftMark = (target: MarkTarget) => {
+    if (!currentSlide) return;
+    setMarkProblem(null);
+    if (draftMarks.length >= MAX_MARKS_PER_MESSAGE) {
+      setMarkProblem(`One message takes at most ${MAX_MARKS_PER_MESSAGE} marks: send these first.`);
+      return;
+    }
+    const slides = distinct([...draftMarks.map((mark) => mark.slideId), currentSlide.objectId]);
+    if (slides.length > MAX_MARKED_SLIDES_PER_MESSAGE) {
+      setMarkProblem(`One message takes marks on at most ${MAX_MARKED_SLIDES_PER_MESSAGE} slides: send these first.`);
+      return;
+    }
+    draftKeyRef.current += 1;
+    setDraftMarks((drafts) => [...drafts, { ...target, key: draftKeyRef.current, slideId: currentSlide.objectId }]);
+  };
+
+  const removeDraftMark = (key: number) => {
+    setMarkProblem(null);
+    setDraftMarks((drafts) => drafts.filter((mark) => mark.key !== key));
+  };
+
+  const shownMarksOf = (slideId: string): ShownMark[] => [
+    ...doc.marks
+      .filter((mark) => !mark.done && mark.slideId === slideId)
+      .map((mark) => ({
+        key: mark.id,
+        number: markNumber(mark),
+        box: mark.box,
+        draft: false,
+        note: mark.note,
+        onRemove: () => window.mirador.apply({ op: "removeMark", mark: mark.id }),
+      })),
+    ...draftMarks.flatMap((mark, index) =>
+      mark.slideId === slideId
+        ? [{ key: `draft-${mark.key}`, number: draftNumber(index), box: mark.box, draft: true, onRemove: () => removeDraftMark(mark.key) }]
+        : [],
+    ),
+  ];
+
+  /** Google's picture of each marked slide that has one, with its marks drawn on; a picture that won't load is left out. */
+  const picturesOfMarks = async (numbered: Array<DraftMark & { id: string }>) => {
+    if (!deck || !doc.snapshot) return [];
+    const pageSize = doc.snapshot.pageSize;
+    const pictured = distinct(numbered.map((mark) => mark.slideId)).flatMap((id) => deck.slides.filter((slide) => slide.objectId === id && slide.picture));
+    const drawn = await Promise.all(
+      pictured.map(async (slide) => {
+        const marks = numbered.filter((mark) => mark.slideId === slide.objectId).map((mark) => ({ number: markNumber(mark), box: mark.box }));
+        try {
+          return { slideId: slide.objectId, image: await markedPicture(slide.picture!, pageSize, marks) };
+        } catch {
+          return null;
+        }
+      }),
+    );
+    return drawn.filter((picture) => picture !== null);
+  };
+
+  const sendMarks = async () => {
+    const note = askQuestion.trim();
+    if (!doc.snapshot || !deck || draftMarks.length === 0 || !note || sendingMarks) return;
+    setSendingMarks(true);
+    setMarkProblem(null);
+    try {
+      const numbered = draftMarks.map((mark, index) => ({ ...mark, id: `m${draftNumber(index)}` }));
+      const pictures = await picturesOfMarks(numbered);
+      window.mirador.apply({
+        op: "mark",
+        marks: numbered.map((mark) => ({ slide: mark.slideId, box: mark.box, element: mark.elementId, cell: mark.cell })),
+        note,
+      });
+      const text = markMessage(
+        doc.snapshot.title,
+        deck,
+        numbered,
+        note,
+        pictures.map((picture) => picture.slideId),
+      );
+      await window.mirador.prompt(text, { images: pictures.map((picture) => picture.image) });
+      setDraftMarks([]);
+      setAskQuestion("");
+      setMarking(false);
+      setAskOpen(false);
+    } catch (error) {
+      setMarkProblem(error instanceof Error ? error.message : String(error));
+    } finally {
+      setSendingMarks(false);
+    }
+  };
+
+  const sendToAgent = () => (draftMarks.length > 0 ? sendMarks() : askAgentAboutSlide());
+
+  const toggleMarking = () => {
+    setMarkProblem(null);
+    if (!marking) setAskOpen(true);
+    setMarking(!marking);
   };
 
   const applyQuotaProjectAndPull = () => {
@@ -406,6 +526,7 @@ export function App({ state }: { state: AppDocumentState<GoogleSlides> }) {
             pageSize={doc.snapshot.pageSize}
             selectedSlideId={currentSlide.objectId}
             busy={busy}
+            marksOf={shownMarksOf}
             onSelectSlide={(id) => setSelectedSlideId(id)}
             onAddSlide={(layout, at) => window.mirador.apply({ op: "addSlide", layout, at })}
             onDuplicateSlide={(slideId) => window.mirador.apply({ op: "duplicateSlide", slide: slideId })}
@@ -577,6 +698,15 @@ export function App({ state }: { state: AppDocumentState<GoogleSlides> }) {
                 <span className="divider" />
                 <button
                   type="button"
+                  className={marking ? "active marking-toggle" : "marking-toggle"}
+                  aria-pressed={marking}
+                  title="Drag a box or click an element to mark it for the agent"
+                  onClick={toggleMarking}
+                >
+                  Mark
+                </button>
+                <button
+                  type="button"
                   className={askOpen ? "active" : ""}
                   onClick={() => setAskOpen((v) => !v)}
                 >
@@ -585,30 +715,58 @@ export function App({ state }: { state: AppDocumentState<GoogleSlides> }) {
               </div>
             </div>
 
-            {askOpen && (
+            {(askOpen || marking || draftMarks.length > 0) && (
               <div className="ask-popover">
+                {draftMarks.length > 0 ? (
+                  <ul className="mark-drafts" aria-label="Marks to send">
+                    {draftMarks.map((mark, index) => (
+                      <li key={mark.key}>
+                        <button type="button" className="mark-number" onClick={() => setSelectedSlideId(mark.slideId)}>
+                          {draftNumber(index)}
+                        </button>
+                        <span className="mark-place">{markLabel(deck, mark)}</span>
+                        <button type="button" aria-label={`Remove mark ${draftNumber(index)}`} onClick={() => removeDraftMark(mark.key)}>
+                          ×
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  marking && <p className="mark-hint quiet">Drag a box, or click a text box, shape or table cell, to mark it. Marks can go on up to {MAX_MARKED_SLIDES_PER_MESSAGE} slides.</p>
+                )}
+                {markProblem && <p className="mark-hint problem-text">{markProblem}</p>}
                 <textarea
                   rows={2}
-                  aria-label={`Ask the agent about Slide ${currentSlide.slideNumber ?? currentSlide.objectId}`}
+                  aria-label={draftMarks.length > 0 ? "What the agent should do with the marks" : `Ask the agent about Slide ${currentSlide.slideNumber ?? currentSlide.objectId}`}
                   placeholder={
-                    selectedShape
-                      ? `Ask the agent about ${elementLabel(selectedShape)} on Slide ${currentSlide.slideNumber ?? ""}…`
-                      : `Ask the agent about Slide ${currentSlide.slideNumber ?? ""}…`
+                    draftMarks.length > 0
+                      ? `Tell the agent what to do with ${draftMarks.length === 1 ? `mark ${draftNumber(0)}` : `marks ${draftNumber(0)}–${draftNumber(draftMarks.length - 1)}`}…`
+                      : selectedShape
+                        ? `Ask the agent about ${elementLabel(selectedShape)} on Slide ${currentSlide.slideNumber ?? ""}…`
+                        : `Ask the agent about Slide ${currentSlide.slideNumber ?? ""}…`
                   }
                   value={askQuestion}
                   onChange={(e) => setAskQuestion(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
                       e.preventDefault();
-                      askAgentAboutSlide();
+                      sendToAgent();
                     }
                   }}
                 />
                 <div className="row">
-                  <button type="button" className="primary" disabled={!askQuestion.trim()} onClick={askAgentAboutSlide}>
-                    Send to agent
+                  <button type="button" className="primary" disabled={!askQuestion.trim() || sendingMarks} onClick={sendToAgent}>
+                    {draftMarks.length > 0 ? "Send marks to agent" : "Send to agent"}
                   </button>
-                  <button type="button" onClick={() => setAskOpen(false)}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAskOpen(false);
+                      setMarking(false);
+                      setDraftMarks([]);
+                      setMarkProblem(null);
+                    }}
+                  >
                     Cancel
                   </button>
                 </div>
@@ -625,6 +783,9 @@ export function App({ state }: { state: AppDocumentState<GoogleSlides> }) {
                   selectedElementId={selectedElementId}
                   highlightedElementId={highlightedElementId}
                   onSelectElement={(id) => setSelectedElementId(id)}
+                  marks={shownMarksOf(currentSlide.objectId)}
+                  marking={marking}
+                  onMark={addDraftMark}
                   onCommitShapeText={(elementId, text) =>
                     window.mirador.apply({
                       op: "setText",
